@@ -76,6 +76,13 @@ variable "refresh_token_validity_hours" {
   }
 }
 
+variable "source_identity_claim" {
+  description = "Add the https://aws.amazon.com/source_identity claim to ID tokens through the pre-token-generation trigger, attaching the trigger without enterprise SSO too. Required by user-credential file transfers."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "sso_providers" {
   description = "Normalized OIDC and SAML provider definitions."
   type = map(object({

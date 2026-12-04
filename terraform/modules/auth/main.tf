@@ -54,6 +54,21 @@ locals {
   # Without an explicit value, refresh tokens keep their historical lifetimes:
   # one day with enterprise SSO, seven days in local mode.
   refresh_token_validity_hours = coalesce(var.refresh_token_validity_hours, local.sso_enabled ? 24 : 168)
+
+  # The pre-token-generation trigger (a V1_0 event: lambda_config sets no
+  # version) maps SSO roles and, for user-credential file transfers, adds the
+  # source identity claim to the ID tokens of every user, local or federated.
+  pre_token_enabled = local.sso_enabled || var.source_identity_claim
+
+  sso_token_environment = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
+    AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
+    POWERTOOLS_SERVICE_NAME = var.powertools_service_name
+    POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
+    SSO_ROLE_CONFIG         = jsonencode(local.role_config)
+    ACCESS_TABLE            = var.access_table_name
+  }, var.source_identity_claim ? { SOURCE_IDENTITY_CLAIM = "true" } : {})
 }
 
 data "aws_secretsmanager_secret_version" "oidc_client_secret" {
@@ -62,7 +77,7 @@ data "aws_secretsmanager_secret_version" "oidc_client_secret" {
 }
 
 module "sso_token_lambda" {
-  count   = local.sso_enabled ? 1 : 0
+  count   = local.pre_token_enabled ? 1 : 0
   source  = "terraform-aws-modules/lambda/aws"
   version = "~> 8.0"
 
@@ -143,21 +158,13 @@ module "sso_token_lambda" {
     },
   )
 
-  environment_variables = {
-    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
-
-    AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
-    POWERTOOLS_SERVICE_NAME = var.powertools_service_name
-    POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
-    SSO_ROLE_CONFIG         = jsonencode(local.role_config)
-    ACCESS_TABLE            = var.access_table_name
-  }
+  environment_variables = local.sso_token_environment
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
 resource "aws_lambda_permission" "allow_cognito_sso_token" {
-  count = local.sso_enabled ? 1 : 0
+  count = local.pre_token_enabled ? 1 : 0
 
   statement_id   = "AllowCognitoUserPoolInvoke"
   action         = "lambda:InvokeFunction"
@@ -248,7 +255,7 @@ resource "aws_cognito_user_pool" "main" {
   }
 
   dynamic "lambda_config" {
-    for_each = local.sso_enabled ? [1] : []
+    for_each = local.pre_token_enabled ? [1] : []
     content {
       pre_token_generation = module.sso_token_lambda[0].lambda_function_arn
     }

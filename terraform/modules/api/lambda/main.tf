@@ -33,6 +33,15 @@ locals {
     RUNTIME_MCP_CREDENTIALS = "gateway_only"
   } : {}
 
+  # file_transfer_mode = user-credentials (the shared file-transfer helper): the
+  # intents, projects and discussions Lambdas exchange the caller's ID token for
+  # one-object credentials instead of presigning. Unset in the default mode.
+  user_credential_file_transfers = var.file_transfer_mode == "user-credentials"
+  file_transfer_env = local.user_credential_file_transfers ? {
+    FILE_TRANSFER_MODE     = "user-credentials"
+    FILE_TRANSFER_ROLE_ARN = var.file_transfer_role_arn
+  } : {}
+
   # Lambdas that bundle code from lambda/shared/** via esbuild are packaged by
   # the terraform-aws-modules/lambda module,
   # which only hashes each Lambda's OWN source_path directory. A change in a
@@ -427,6 +436,24 @@ resource "aws_iam_role_policy" "trackers" {
         }
       ] : [],
     )
+  })
+}
+
+# User-credential file transfers: tracker attachment import receives a bucket
+# and key instead of a presigned URL and writes the staged object with this
+# role. A system job, so S3 data events name the trackers role.
+resource "aws_iam_role_policy" "trackers_file_transfer" {
+  count = local.user_credential_file_transfers ? 1 : 0
+
+  name = "tracker-attachment-import"
+  role = aws_iam_role.trackers.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:PutObject"]
+      Resource = "${var.artifacts_bucket_arn}/intent-attachments/staging/*"
+    }]
   })
 }
 
@@ -1708,6 +1735,45 @@ module "credential_metadata_lambda" {
 
 }
 
+locals {
+  projects_environment = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
+    AWS_SDK_UA_APP_ID              = var.aws_sdk_ua_app_id
+    ACCESS_TABLE                   = var.access_table_name
+    AUDIT_TABLE                    = var.audit_table_name
+    NEPTUNE_ENDPOINT               = var.neptune_endpoint
+    ENVIRONMENT                    = var.environment
+    CORS_ALLOWED_ORIGINS           = var.cors_allowed_origins
+    GITLAB_INSTANCE_SECRETS        = jsonencode(var.gitlab_instance_secrets)
+    GIT_CONNECTIONS_TABLE          = var.git_connections_table_name
+    GIT_PROVIDER_CONNECTIONS_TABLE = var.git_provider_connections_table_name
+    SOURCE_CONTROL_BINDINGS_TABLE  = var.source_control_bindings_table_name
+    ARTIFACTS_BUCKET               = var.artifacts_bucket_name
+    # Powertools structured logging (see lambda/projects/index.js).
+    POWERTOOLS_SERVICE_NAME     = local.powertools_service_name
+    POWERTOOLS_LOG_LEVEL        = var.powertools_log_level
+    POWERTOOLS_LOGGER_LOG_EVENT = tostring(var.powertools_log_event)
+    # Project delete fans out into the intents' process state: the v2 process
+    # table (drained per intent, incl. metrics), the intent-scoped Yjs docs, and
+    # the AgentCore runtime (stop live sessions of deleted intents).
+    V2_PROCESS_TABLE              = var.v2_executions_table_name
+    YJS_DOCUMENTS_TABLE           = var.yjs_documents_table_name
+    AGENTCORE_RUNTIME_ARN         = var.agentcore_runtime_arn
+    ENVIRONMENT_REGISTRY_TABLE    = var.environment_registry_table_name
+    RUNTIME_COMPATIBILITY_VERSION = var.runtime_compatibility_version
+    # MCP secrets: the base SSM prefix for per-var SecureStrings (project tier at
+    # {prefix}/projects/<id>/mcp-secrets/<VAR>) + the global config read for the
+    # save-time cross-tier collision check.
+    MCP_SECRETS_SSM_PREFIX    = "/${var.project_name}/${var.environment}"
+    AGENT_SETTINGS_SSM_PREFIX = "/${var.project_name}/${var.environment}"
+    # Connects the repositories of a space's methodology setting on a save.
+    SOURCE_CONTROL_METHODOLOGY_FUNCTION = module.source_control_methodology_alias.lambda_alias_arn
+    }, var.enable_mcp_gateway ? {
+    GATEWAY_GRANT_RETIREMENT_TABLE = var.gateway_grant_retirement_table_name
+  } : {}, local.notification_event_env, local.file_transfer_env, local.runtime_mcp_policy_env)
+}
+
 # Projects Lambda
 module "projects_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
@@ -1744,42 +1810,7 @@ module "projects_lambda" {
   vpc_subnet_ids         = var.private_subnet_ids
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
-  environment_variables = merge({
-    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
-
-    AWS_SDK_UA_APP_ID              = var.aws_sdk_ua_app_id
-    ACCESS_TABLE                   = var.access_table_name
-    AUDIT_TABLE                    = var.audit_table_name
-    NEPTUNE_ENDPOINT               = var.neptune_endpoint
-    ENVIRONMENT                    = var.environment
-    CORS_ALLOWED_ORIGINS           = var.cors_allowed_origins
-    GITLAB_INSTANCE_SECRETS        = jsonencode(var.gitlab_instance_secrets)
-    GIT_CONNECTIONS_TABLE          = var.git_connections_table_name
-    GIT_PROVIDER_CONNECTIONS_TABLE = var.git_provider_connections_table_name
-    SOURCE_CONTROL_BINDINGS_TABLE  = var.source_control_bindings_table_name
-    ARTIFACTS_BUCKET               = var.artifacts_bucket_name
-    # Powertools structured logging (see lambda/projects/index.js).
-    POWERTOOLS_SERVICE_NAME     = local.powertools_service_name
-    POWERTOOLS_LOG_LEVEL        = var.powertools_log_level
-    POWERTOOLS_LOGGER_LOG_EVENT = tostring(var.powertools_log_event)
-    # Project delete fans out into the intents' process state: the v2 process
-    # table (drained per intent, incl. metrics), the intent-scoped Yjs docs, and
-    # the AgentCore runtime (stop live sessions of deleted intents).
-    V2_PROCESS_TABLE              = var.v2_executions_table_name
-    YJS_DOCUMENTS_TABLE           = var.yjs_documents_table_name
-    AGENTCORE_RUNTIME_ARN         = var.agentcore_runtime_arn
-    ENVIRONMENT_REGISTRY_TABLE    = var.environment_registry_table_name
-    RUNTIME_COMPATIBILITY_VERSION = var.runtime_compatibility_version
-    # MCP secrets: the base SSM prefix for per-var SecureStrings (project tier at
-    # {prefix}/projects/<id>/mcp-secrets/<VAR>) + the global config read for the
-    # save-time cross-tier collision check.
-    MCP_SECRETS_SSM_PREFIX    = "/${var.project_name}/${var.environment}"
-    AGENT_SETTINGS_SSM_PREFIX = "/${var.project_name}/${var.environment}"
-    # Connects the repositories of a space's methodology setting on a save.
-    SOURCE_CONTROL_METHODOLOGY_FUNCTION = module.source_control_methodology_alias.lambda_alias_arn
-    }, var.enable_mcp_gateway ? {
-    GATEWAY_GRANT_RETIREMENT_TABLE = var.gateway_grant_retirement_table_name
-  } : {}, local.notification_event_env, local.runtime_mcp_policy_env)
+  environment_variables = local.projects_environment
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
@@ -3067,6 +3098,36 @@ resource "aws_iam_role_policy" "discussion_attachment_deletion" {
   })
 }
 
+locals {
+  discussions_environment = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
+    AWS_SDK_UA_APP_ID                   = var.aws_sdk_ua_app_id
+    POWERTOOLS_SERVICE_NAME             = local.powertools_service_name
+    POWERTOOLS_LOG_LEVEL                = var.powertools_log_level
+    POWERTOOLS_LOGGER_LOG_EVENT         = tostring(var.powertools_log_event)
+    ACCESS_TABLE                        = var.access_table_name
+    AUDIT_TABLE                         = var.audit_table_name
+    NEPTUNE_ENDPOINT                    = var.neptune_endpoint
+    ENVIRONMENT                         = var.environment
+    CORS_ALLOWED_ORIGINS                = var.cors_allowed_origins
+    REALTIME_SECRET_PARAM               = var.realtime_doc_secret_param_name
+    LOCKS_TABLE                         = var.discussion_locks_table_name
+    READ_STATE_TABLE                    = var.discussion_read_state_table_name
+    ARTIFACTS_BUCKET                    = var.artifacts_bucket_name
+    V2_PROCESS_TABLE                    = var.v2_executions_table_name
+    CONNECTIONS_TABLE                   = var.connections_table_name
+    WEBSOCKET_ENDPOINT                  = var.websocket_api_endpoint_https
+    AGENTCORE_RUNTIME_ARN               = var.agentcore_runtime_arn
+    AGENT_SETTINGS_SSM_PREFIX           = "/${var.project_name}/${var.environment}"
+    AGENT_CREDENTIAL_METADATA_FUNCTION  = local.credential_metadata_function_arn
+    AGENT_CREDENTIAL_GRANT_SECRET_PARAM = var.agent_credential_grant_secret_param_name
+    # Takeover-safety invariant: must match the discussions Lambda `timeout`;
+    # the lambda asserts message-guard pending window (120 s) > this at init.
+    LAMBDA_TIMEOUT_SECONDS = "30"
+  }, var.enable_mcp_gateway ? { GATEWAY_GRANT_KEY_ID = var.gateway_grant_key_arn } : {}, local.notification_event_env, local.file_transfer_env)
+}
+
 # Discussions Lambda
 module "discussions_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
@@ -3096,33 +3157,7 @@ module "discussions_lambda" {
   vpc_subnet_ids         = var.private_subnet_ids
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
-  environment_variables = merge({
-    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
-
-    AWS_SDK_UA_APP_ID                   = var.aws_sdk_ua_app_id
-    POWERTOOLS_SERVICE_NAME             = local.powertools_service_name
-    POWERTOOLS_LOG_LEVEL                = var.powertools_log_level
-    POWERTOOLS_LOGGER_LOG_EVENT         = tostring(var.powertools_log_event)
-    ACCESS_TABLE                        = var.access_table_name
-    AUDIT_TABLE                         = var.audit_table_name
-    NEPTUNE_ENDPOINT                    = var.neptune_endpoint
-    ENVIRONMENT                         = var.environment
-    CORS_ALLOWED_ORIGINS                = var.cors_allowed_origins
-    REALTIME_SECRET_PARAM               = var.realtime_doc_secret_param_name
-    LOCKS_TABLE                         = var.discussion_locks_table_name
-    READ_STATE_TABLE                    = var.discussion_read_state_table_name
-    ARTIFACTS_BUCKET                    = var.artifacts_bucket_name
-    V2_PROCESS_TABLE                    = var.v2_executions_table_name
-    CONNECTIONS_TABLE                   = var.connections_table_name
-    WEBSOCKET_ENDPOINT                  = var.websocket_api_endpoint_https
-    AGENTCORE_RUNTIME_ARN               = var.agentcore_runtime_arn
-    AGENT_SETTINGS_SSM_PREFIX           = "/${var.project_name}/${var.environment}"
-    AGENT_CREDENTIAL_METADATA_FUNCTION  = local.credential_metadata_function_arn
-    AGENT_CREDENTIAL_GRANT_SECRET_PARAM = var.agent_credential_grant_secret_param_name
-    # Takeover-safety invariant: must match `timeout` above; the
-    # lambda asserts message-guard pending window (120 s) > this at init.
-    LAMBDA_TIMEOUT_SECONDS = "30"
-  }, var.enable_mcp_gateway ? { GATEWAY_GRANT_KEY_ID = var.gateway_grant_key_arn } : {}, local.notification_event_env)
+  environment_variables = local.discussions_environment
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
@@ -3856,7 +3891,7 @@ locals {
     }, var.enable_engine_data ? { GATEWAY_GRANT_KEY_ID = var.gateway_grant_key_arn } : {},
     var.enable_mcp_gateway ? {
       GATEWAY_GRANT_RETIREMENT_TABLE = var.gateway_grant_retirement_table_name
-  } : {}, local.runtime_mcp_policy_env)
+  } : {}, local.file_transfer_env, local.runtime_mcp_policy_env)
 }
 
 module "intents_lambda" {

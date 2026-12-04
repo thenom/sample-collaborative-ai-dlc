@@ -127,6 +127,7 @@ For managed installations, set the deployment name, AWS Region, application doma
 | [`enforce_runtime_grants`](#enforce_runtime_grants)                                           | Reject legacy runtime requests and retire direct data permissions.                         |
 | [`environment`](#environment)                                                                 | Deployment name; only prod selects production behavior.                                    |
 | [`extra_tags`](#extra_tags)                                                                   | Additional AWS provider default tags.                                                      |
+| [`file_transfer_mode`](#file_transfer_mode)                                                   | Use presigned URLs or per-transfer user credentials for browser file transfers.            |
 | [`gitlab_instance_secrets`](#gitlab_instance_secrets)                                         | Register self-managed GitLab OAuth applications by hostname.                               |
 | [`iam_permissions_boundary_arn`](#iam_permissions_boundary_arn)                               | Existing permissions boundary for deployment-created IAM roles.                            |
 | [`iam_role_path`](#iam_role_path)                                                             | Organization path for deployment-created IAM roles.                                        |
@@ -1037,6 +1038,36 @@ enable_vpc_flow_logs = true
 For a managed installation, add it to the environment `.tfvars` file and deploy it with `update --reapply`, as described in [Change settings on a managed installation](#change-settings-on-a-managed-installation).
 
 The log group keeps records for 7 days (30 in `prod`). CloudWatch Logs bills the ingestion per GB and the stored records until they expire, and the volume grows with the number of flows: a lightly used test deployment produced about 0.08 GB per day, and busier deployments produce more. Review [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) (vended logs) before enabling it. Leave it disabled when the account already collects flow logs centrally. It applies only to a VPC the platform creates: with [`existing_vpc_id`](#deploy-into-an-existing-vpc) no flow log is created, since the VPC's owner may already capture its traffic. Setting it back to `false` removes the flow log, its delivery role and its log group, including the records already delivered.
+
+#### `file_transfer_mode`
+
+**Type:** string. **Default:** `"presigned"`. **Allowed:** `"presigned"`, `"user-credentials"`.
+
+Controls how browsers upload and download files in the artifacts bucket: intent and discussion attachments, compose reports, custom rules and workspace exports.
+
+- `presigned` hands the browser a presigned URL or a presigned POST form for each transfer. S3 data events name the role of the API function that signed it, not the user.
+- `user-credentials` hands the browser temporary credentials for the one object instead. The browser signs the S3 request itself with a SigV4 `Authorization` header and sends it straight to the bucket.
+
+Choose `user-credentials` when your organization denies presigned S3 requests, for example with an AWS Control Tower control such as CT.S3.PV.2 that requires `s3:authType` to be `REST-HEADER`. Choose it also when S3 data events must name the person who uploaded or downloaded a file.
+
+For each transfer in `user-credentials` mode, the API function first authorizes the caller for the object, as in `presigned` mode. It then calls AWS STS `AssumeRoleWithWebIdentity` with the caller's own Cognito ID token, the role `<project_name>-file-transfer-<environment>` and a session policy that allows only this upload or download of this one object. The credentials expire after 15 minutes. The ID token carries a `https://aws.amazon.com/source_identity` claim, so STS sets the session's source identity to the user's email address, or to the Cognito user ID (`sub`) when the email address is not a valid source identity. CloudTrail S3 data events record it as `userIdentity.sessionContext.sourceIdentity`, and the role session name is the Cognito user ID.
+
+Terraform then creates:
+
+- an IAM OIDC identity provider for the user pool, which trusts ID tokens issued to the web application's app client;
+- the transfer role, with [`iam_role_path`](#iam_role_path) and [`iam_permissions_boundary_arn`](#iam_permissions_boundary_arn). Its trust policy accepts only ID tokens that carry a source identity. Its policy is the ceiling for every session: writes to the attachment staging, custom rules and compose report prefixes, and reads of the workflow export, custom rules and attachment prefixes;
+- the pre-token-generation trigger that adds the claim. It is attached in every [`auth_mode`](#auth_mode), including `local`, and runs on each sign-in and token refresh;
+- a grant for the trackers function to write imported tracker attachments with its own role. It is a system job, so these data events name that role.
+
+Requirements and limits:
+
+- Browsers must reach the bucket's regional endpoint (`https://<bucket>.s3.<region>.amazonaws.com`) directly, so allow it in any proxy or network allowlist. If your organization also requires TLS 1.3 for S3, for example with CT.S3.PV.3, the browsers must support it.
+- API functions attached to the VPC call STS. The VPC the platform creates gives them NAT egress. In a VPC without internet egress, add an STS interface endpoint (`com.amazonaws.<region>.sts`).
+- Downloads are read into browser memory before they are saved, so a very large workspace export needs as much free memory in the browser.
+- The per-person record exists only if CloudTrail logs S3 data events for the artifacts bucket. Turn them on in a trail or event data store; they are billed per event, see [CloudTrail pricing](https://aws.amazon.com/cloudtrail/pricing/). The source identity can be an email address, which is personal data: apply your retention rules to those logs.
+- ID tokens issued before the switch carry no source identity, and STS rejects them. Transfers work again when the web application refreshes its tokens, within [`auth_id_token_validity_minutes`](#auth_id_token_validity_minutes), or when the user signs in again.
+
+Example: `file_transfer_mode = "user-credentials"`. Setting it back to `"presigned"` removes the identity provider, the role and the trackers grant, and detaches the trigger unless enterprise SSO uses it.
 
 #### `powertools_log_level`
 

@@ -127,3 +127,92 @@ run "discussion_file_permissions_and_cleanup" {
     error_message = "Ordinary discussion traffic must not hide missing cleanup runs."
   }
 }
+
+# The transfer Lambdas and the functions their environments name.
+override_module {
+  target  = module.source_control_methodology_alias
+  outputs = { lambda_alias_arn = "arn:aws:lambda:us-east-1:123456789012:function:source-control:methodology" }
+}
+override_module {
+  target  = module.intents_lambda
+  outputs = { lambda_function_name = "intents" }
+}
+override_module {
+  target  = module.projects_lambda
+  outputs = { lambda_function_name = "projects" }
+}
+override_module {
+  target  = module.source_control_lambda
+  outputs = { lambda_function_name = "source-control" }
+}
+override_module {
+  target  = module.trackers_lambda
+  outputs = { lambda_function_name = "trackers" }
+}
+override_module {
+  target  = module.v2_orchestrator_lambda
+  outputs = { lambda_function_name = "v2-orchestrator" }
+}
+override_module {
+  target  = module.v2_orchestrator_alias
+  outputs = { lambda_alias_name = "live" }
+}
+
+# file_transfer_mode: the default presigned mode adds no environment and no
+# grant; user-credentials tells the three transfer Lambdas which role to assume
+# and lets the trackers Lambda write staged imports itself.
+run "presigned_file_transfers_add_nothing" {
+  command = plan
+  module { source = "./modules/api/lambda" }
+  plan_options {
+    target = [
+      aws_iam_role_policy.trackers_file_transfer,
+      module.intents_lambda,
+      module.projects_lambda,
+      module.discussions_lambda,
+    ]
+  }
+  assert {
+    condition = alltrue([for environment in [local.intents_environment, local.projects_environment, local.discussions_environment] :
+      !contains(keys(environment), "FILE_TRANSFER_MODE") && !contains(keys(environment), "FILE_TRANSFER_ROLE_ARN")
+    ])
+    error_message = "Presigned mode must leave the Lambda environments unchanged."
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.trackers_file_transfer) == 0
+    error_message = "Presigned mode must not grant the trackers Lambda S3 writes."
+  }
+}
+
+run "user_credential_file_transfers_configure_lambdas" {
+  command = plan
+  module { source = "./modules/api/lambda" }
+  variables {
+    file_transfer_mode     = "user-credentials"
+    file_transfer_role_arn = "arn:aws:iam::123456789012:role/test-file-transfer-test"
+    artifacts_bucket_arn   = "arn:aws:s3:::test-artifacts"
+  }
+  plan_options {
+    target = [
+      aws_iam_role_policy.trackers_file_transfer,
+      module.intents_lambda,
+      module.projects_lambda,
+      module.discussions_lambda,
+    ]
+  }
+  assert {
+    condition = alltrue([for environment in [local.intents_environment, local.projects_environment, local.discussions_environment] :
+      environment.FILE_TRANSFER_MODE == "user-credentials" &&
+      environment.FILE_TRANSFER_ROLE_ARN == "arn:aws:iam::123456789012:role/test-file-transfer-test"
+    ])
+    error_message = "The intents, projects and discussions Lambdas must receive the mode and the transfer role."
+  }
+  assert {
+    condition = jsondecode(aws_iam_role_policy.trackers_file_transfer[0].policy).Statement == [{
+      Effect   = "Allow"
+      Action   = ["s3:PutObject"]
+      Resource = "arn:aws:s3:::test-artifacts/intent-attachments/staging/*"
+    }]
+    error_message = "The trackers Lambda may write only staged intent attachments."
+  }
+}

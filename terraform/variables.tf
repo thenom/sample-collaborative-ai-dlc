@@ -427,6 +427,18 @@ variable "cors_allow_localhost" {
   default     = true
 }
 
+variable "file_transfer_mode" {
+  description = "How browsers upload and download files in the artifacts bucket. presigned (default) hands out presigned URLs and POST forms. user-credentials hands each transfer temporary credentials for one object, obtained with the caller's own Cognito ID token, so the browser signs the request with a SigV4 Authorization header and S3 data events name the user. Use user-credentials where an organization denies presigned S3 requests."
+  type        = string
+  default     = "presigned"
+  nullable    = false
+
+  validation {
+    condition     = contains(["presigned", "user-credentials"], var.file_transfer_mode)
+    error_message = "file_transfer_mode must be one of: presigned, user-credentials."
+  }
+}
+
 variable "acm_certificate_arn" {
   description = "ARN of an existing ACM certificate in us-east-1 covering app_domain and app_domain_aliases. Use this when certificates are managed centrally, imported, or issued from a private CA. Leave empty to have Terraform request and DNS-validate one, which requires route53_zone_id."
   type        = string

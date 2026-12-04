@@ -204,3 +204,93 @@ run "rejects_refresh_token_below_one_hour" {
 
   expect_failures = [var.refresh_token_validity_hours]
 }
+
+# User-credential file transfers need the source identity claim in every ID
+# token, so the pre-token-generation trigger is attached without SSO too.
+run "local_mode_has_no_token_trigger_by_default" {
+  command = plan
+
+  module {
+    source = "./modules/auth"
+  }
+
+  assert {
+    condition     = length(aws_cognito_user_pool.main.lambda_config) == 0 && length(aws_lambda_permission.allow_cognito_sso_token) == 0
+    error_message = "Without SSO or the source identity claim the user pool must have no pre-token-generation trigger."
+  }
+}
+
+run "source_identity_claim_attaches_trigger_without_sso" {
+  command = plan
+
+  module {
+    source = "./modules/auth"
+  }
+
+  override_module {
+    target = module.sso_token_lambda[0]
+    outputs = {
+      lambda_function_name = "test-sso-token"
+      lambda_function_arn  = "arn:aws:lambda:eu-central-1:111122223333:function:test-sso-token"
+    }
+  }
+
+  variables {
+    source_identity_claim = true
+  }
+
+  assert {
+    condition     = one(aws_cognito_user_pool.main.lambda_config).pre_token_generation == "arn:aws:lambda:eu-central-1:111122223333:function:test-sso-token"
+    error_message = "The source identity claim must attach the pre-token-generation trigger in local mode."
+  }
+
+  assert {
+    condition     = length(aws_lambda_permission.allow_cognito_sso_token) == 1
+    error_message = "Cognito must be allowed to invoke the trigger."
+  }
+
+  assert {
+    condition     = local.sso_token_environment.SOURCE_IDENTITY_CLAIM == "true"
+    error_message = "The trigger must be told to add the source identity claim."
+  }
+
+  assert {
+    condition     = output.sso_token_lambda_arn == ""
+    error_message = "The SSO claims backfill must not start without SSO."
+  }
+}
+
+run "sso_trigger_keeps_environment_without_claim" {
+  command = plan
+
+  module {
+    source = "./modules/auth"
+  }
+
+  override_module {
+    target = module.sso_token_lambda[0]
+    outputs = {
+      lambda_function_name = "test-sso-token"
+      lambda_function_arn  = "arn:aws:lambda:eu-central-1:111122223333:function:test-sso-token"
+    }
+  }
+
+  variables {
+    auth_mode = "hybrid"
+    sso_providers = {
+      CorporateOIDC = {
+        display_name      = "Corporate login"
+        type              = "oidc"
+        issuer_url        = "https://idp.example.com"
+        client_id         = "test-client"
+        client_secret_arn = "arn:aws:secretsmanager:eu-central-1:111122223333:secret:test-client-AbCdEf"
+        email_claim       = "email"
+      }
+    }
+  }
+
+  assert {
+    condition     = !contains(keys(local.sso_token_environment), "SOURCE_IDENTITY_CLAIM")
+    error_message = "SSO without user-credential file transfers must leave the trigger environment unchanged."
+  }
+}

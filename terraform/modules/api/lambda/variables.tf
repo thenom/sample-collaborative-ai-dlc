@@ -91,6 +91,19 @@ variable "artifacts_bucket_arn" {
   type        = string
 }
 
+variable "file_transfer_mode" {
+  description = "presigned or user-credentials; see the root variable of the same name"
+  type        = string
+  default     = "presigned"
+  nullable    = false
+}
+
+variable "file_transfer_role_arn" {
+  description = "Role the API Lambdas assume with the caller's ID token for user-credential file transfers (used only when file_transfer_mode is user-credentials)"
+  type        = string
+  default     = null
+}
+
 variable "blocks_table_name" {
   description = "Name of the building-blocks table"
   type        = string

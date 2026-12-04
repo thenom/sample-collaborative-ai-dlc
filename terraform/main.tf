@@ -412,6 +412,9 @@ module "auth" {
   id_token_validity_minutes     = var.auth_id_token_validity_minutes
   refresh_token_validity_hours  = var.auth_refresh_token_validity_hours
 
+  # User-credential file transfers need the source identity claim in ID tokens.
+  source_identity_claim = var.file_transfer_mode == "user-credentials"
+
   access_table_name = module.dynamodb.access_table_name
   access_table_arn  = module.dynamodb.access_table_arn
   kms_key_arn       = var.kms_key_arn
@@ -616,6 +619,8 @@ module "lambda" {
   kms_key_arn                              = var.kms_key_arn
   artifacts_bucket_name                    = module.s3.artifacts_bucket_name
   artifacts_bucket_arn                     = module.s3.artifacts_bucket_arn
+  file_transfer_mode                       = var.file_transfer_mode
+  file_transfer_role_arn                   = one(aws_iam_role.file_transfer[*].arn)
   blocks_table_name                        = module.dynamodb.blocks_table_name
   blocks_table_arn                         = module.dynamodb.blocks_table_arn
   v2_executions_table_name                 = module.agentcore.v2_executions_table_name
