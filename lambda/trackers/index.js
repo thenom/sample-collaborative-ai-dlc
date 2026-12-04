@@ -652,6 +652,7 @@ export const handler = async (event, context) => {
         {
           attachmentId: event.attachmentId,
           uploadUrl: event.uploadUrl,
+          upload: event.upload,
           maxBytes: event.maxBytes,
         },
       );

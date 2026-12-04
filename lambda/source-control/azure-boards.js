@@ -377,6 +377,7 @@ async function issueAttachments(ctx, project, options) {
   return transferTrackerAttachment({
     attachment,
     uploadUrl: options.uploadUrl,
+    upload: options.upload,
     maxBytes: options.maxBytes,
     fetchImpl,
     request: ({ signal, redirect }) =>

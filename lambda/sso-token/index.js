@@ -8,6 +8,20 @@ const logger = new Logger({ persistentKeys: { component: 'sso-token' } });
 // the sign-in that started the session and are already recorded.
 const REFRESH_SOURCE = 'TokenGeneration_RefreshTokens';
 
+// STS reads this ID token claim as the SourceIdentity of
+// AssumeRoleWithWebIdentity, so S3 data events of user-credential file
+// transfers name the person. SourceIdentity allows 2-64 of these characters.
+const SOURCE_IDENTITY_CLAIM = 'https://aws.amazon.com/source_identity';
+const SOURCE_IDENTITY_PATTERN = /^[\w+=,.@-]{2,64}$/;
+
+const sourceIdentityClaims = (attributes) => {
+  if (process.env.SOURCE_IDENTITY_CLAIM !== 'true') return {};
+  const value = SOURCE_IDENTITY_PATTERN.test(attributes.email ?? '')
+    ? attributes.email
+    : attributes.sub;
+  return value ? { [SOURCE_IDENTITY_CLAIM]: value } : {};
+};
+
 export const createHandler =
   ({ store = membershipStore } = {}) =>
   async (event, context) => {
@@ -15,7 +29,13 @@ export const createHandler =
     const attributes = event.request?.userAttributes || {};
     const config = parseRoleConfig();
     const result = evaluateSsoRoles(attributes, config);
-    if (!result.federated) return event;
+    const sourceIdentity = sourceIdentityClaims(attributes);
+    if (!result.federated) {
+      if (!Object.keys(sourceIdentity).length) return event;
+      event.response = event.response || {};
+      event.response.claimsOverrideDetails = { claimsToAddOrOverride: sourceIdentity };
+      return event;
+    }
 
     // Record before admission: a user who lost the required claim must not
     // keep the business roles of an earlier sign-in. A failed write fails the
@@ -39,6 +59,7 @@ export const createHandler =
       claimsToAddOrOverride: {
         'custom:identity_provider': result.identity.providerName,
         'custom:role_source': 'sso',
+        ...sourceIdentity,
       },
       groupOverrideDetails: {
         groupsToOverride: result.roles,

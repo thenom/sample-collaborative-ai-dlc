@@ -105,6 +105,7 @@ export function GateAttachmentHistory({
       );
       const link = document.createElement('a');
       link.href = url;
+      link.download = file.filename;
       link.rel = 'noopener noreferrer';
       link.click();
     } catch (reason) {

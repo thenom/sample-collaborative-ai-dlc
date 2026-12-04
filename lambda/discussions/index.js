@@ -1,6 +1,7 @@
 import { spacePermissions, VIEWER_DENIED } from '../shared/space-permissions.js';
 import { authorizeScope } from './services.js';
 import { resolveScope } from './scope.js';
+import { FileTransferError } from '../shared/file-transfers.js';
 // lambda/discussions — scoped discussion threads (router).
 //
 // Threads live under a SCOPE root — a v1 Sprint (`/sprints/{sprintId}/…`) or a
@@ -131,6 +132,10 @@ export const handler = async (event, context) => {
     return res(404, { error: 'Not found' });
   } catch (err) {
     if (err instanceof DiscussionAttachmentError) return res(err.status, { error: err.message });
+    if (err instanceof FileTransferError) {
+      if (err.statusCode >= 500) logger.error('file transfer unavailable', err);
+      return res(err.statusCode, { error: err.message });
+    }
     logger.error('discussions handler error', err);
     return res(500, { error: 'Internal server error' });
   }

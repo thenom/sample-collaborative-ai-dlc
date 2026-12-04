@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { useGateAttachments } from './useGateAttachments';
 import { intentsService, type IntentAttachment } from '@/services/intents';
-import { uploadAttachment } from '@/services/attachment-upload';
+import { sendFileUpload } from '@/services/file-transfers';
 
 vi.mock('@/services/intents', () => ({
   intentsService: {
@@ -12,7 +12,7 @@ vi.mock('@/services/intents', () => ({
     deleteAttachment: vi.fn(),
   },
 }));
-vi.mock('@/services/attachment-upload', () => ({ uploadAttachment: vi.fn() }));
+vi.mock('@/services/file-transfers', () => ({ sendFileUpload: vi.fn() }));
 const file = { attachmentId: 'a1', filename: 'design.pdf', size: 3 } as IntentAttachment;
 beforeEach(() => {
   vi.resetAllMocks();
@@ -23,7 +23,7 @@ beforeEach(() => {
   vi.mocked(intentsService.attachmentUploadUrls).mockResolvedValue({
     uploads: [{ attachmentId: 'a1', url: 'https://upload.test', fields: {} }] as never,
   });
-  vi.mocked(uploadAttachment).mockResolvedValue();
+  vi.mocked(sendFileUpload).mockResolvedValue();
 });
 
 it('requests preview and download URLs in the current intent', async () => {
@@ -78,7 +78,7 @@ it('preserves committed files when a later upload fails', async () => {
     attachments: [file],
     attachmentRevision: 1,
   });
-  vi.mocked(uploadAttachment).mockRejectedValue(new Error('Disconnected'));
+  vi.mocked(sendFileUpload).mockRejectedValue(new Error('Disconnected'));
   const { result } = renderHook(() => useGateAttachments('p1', 'i1', 'h1'));
   await waitFor(() => expect(result.current.files).toHaveLength(1));
   await act(() => result.current.upload([new File(['abc'], 'next.pdf')]));
@@ -95,7 +95,7 @@ it('keeps successful uploads when one file in a selection fails', async () => {
       { attachmentId: 'a2', url: 'https://upload.test', fields: {} },
     ] as never,
   });
-  vi.mocked(uploadAttachment)
+  vi.mocked(sendFileUpload)
     .mockResolvedValueOnce()
     .mockRejectedValueOnce(new Error('Disconnected'));
   vi.mocked(intentsService.gateAttachments).mockResolvedValue({
@@ -120,7 +120,7 @@ it('aborts old uploads and never carries files into another parallel question', 
   });
   await waitFor(() => expect(result.current.files).toHaveLength(1));
   let finish!: () => void;
-  vi.mocked(uploadAttachment).mockImplementation(
+  vi.mocked(sendFileUpload).mockImplementation(
     () =>
       new Promise((resolve) => {
         finish = resolve;
@@ -130,8 +130,8 @@ it('aborts old uploads and never carries files into another parallel question', 
   act(() => {
     uploading = result.current.upload([new File(['abc'], 'next.pdf')]);
   });
-  await waitFor(() => expect(uploadAttachment).toHaveBeenCalled());
-  const signal = vi.mocked(uploadAttachment).mock.calls[0][2];
+  await waitFor(() => expect(sendFileUpload).toHaveBeenCalled());
+  const signal = vi.mocked(sendFileUpload).mock.calls[0][2]!.signal!;
   vi.mocked(intentsService.gateAttachments).mockResolvedValue({
     attachments: [],
     attachmentRevision: 2,

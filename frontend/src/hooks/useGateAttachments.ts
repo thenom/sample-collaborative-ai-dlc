@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { attachmentType, validateAttachmentFile } from '@/lib/attachment-policy';
 import { intentsService, type IntentAttachment } from '@/services/intents';
-import { uploadAttachment } from '@/services/attachment-upload';
+import { sendFileUpload } from '@/services/file-transfers';
 
 export function useGateAttachments(
   projectId: string,
@@ -95,7 +95,7 @@ export function useGateAttachments(
       signal.throwIfAborted();
       const results = await Promise.allSettled(
         uploads.map((reservation, index) =>
-          uploadAttachment(reservation, selected[index], signal, setProgress),
+          sendFileUpload(reservation, selected[index], { signal, onProgress: setProgress }),
         ),
       );
       const failed = selected.filter((_, index) => results[index].status === 'rejected');

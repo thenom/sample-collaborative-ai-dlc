@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 const fileExtension = /\.(?:pdf|docx|xlsx|txt|md|csv|html|png|jpe?g|webp|svg)$/i;
 
@@ -103,13 +104,19 @@ const filenameFromResponse = (response, fallback) => {
   }
 };
 
+let defaultS3;
+
 // Bytes stay in the credential-owning Lambda and go straight to an
 // intent-scoped, short-lived S3 upload URL. They never cross a Lambda JSON
 // response (a 5 MB file would exceed that response limit after base64 encoding).
+// Deployments that deny presigned S3 requests pass `upload` ({ bucket, key })
+// instead, and this Lambda writes the object with its own role.
 export const transferTrackerAttachment = async ({
   attachment,
   request,
   uploadUrl,
+  upload: uploadTarget,
+  s3,
   maxBytes,
   fetchImpl = fetch,
   allowedRedirectHosts = [],
@@ -167,14 +174,29 @@ export const transferTrackerAttachment = async ({
       .split(';')[0]
       .trim()
       .toLowerCase();
-    const upload = await fetchImpl(uploadUrl, {
-      method: 'PUT',
-      body: Buffer.concat(chunks),
-      headers: { 'Content-Type': mimeType },
-      signal,
-    });
-    if (!upload.ok) throw new Error('The attachment could not be stored.');
-    const versionId = upload.headers.get('x-amz-version-id');
+    let versionId;
+    if (uploadTarget) {
+      s3 ??= defaultS3 ??= new S3Client({});
+      const stored = await s3.send(
+        new PutObjectCommand({
+          Bucket: uploadTarget.bucket,
+          Key: uploadTarget.key,
+          Body: Buffer.concat(chunks),
+          ContentType: mimeType,
+        }),
+        { abortSignal: signal },
+      );
+      versionId = stored.VersionId;
+    } else {
+      const upload = await fetchImpl(uploadUrl, {
+        method: 'PUT',
+        body: Buffer.concat(chunks),
+        headers: { 'Content-Type': mimeType },
+        signal,
+      });
+      if (!upload.ok) throw new Error('The attachment could not be stored.');
+      versionId = upload.headers.get('x-amz-version-id');
+    }
     if (!versionId) throw new Error('The attachment upload did not return an object version.');
     return {
       status: 'downloaded',

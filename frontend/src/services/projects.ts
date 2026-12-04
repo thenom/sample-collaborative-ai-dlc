@@ -1,4 +1,5 @@
 import { api, type ApiGetOptions } from './api';
+import type { DownloadTarget, PresignedPost, UploadTarget } from './file-transfers';
 import type { GitProvider } from './gitProvider';
 import type { ProjectEnvironmentAssignment } from './environments';
 // Types only: sourceControl.ts takes `ProjectRepo` from here, also as a type.
@@ -335,12 +336,13 @@ export interface UserPoolIdentity {
 export type AssignableUser = UserPoolIdentity;
 
 // A project custom agent rule (user-uploaded .md reference doc). `s3Key` is the
-// artifacts-bucket key; `downloadUrl`/`uploadUrl` are presigned per request.
+// artifacts-bucket key; `downloadUrl`/`uploadUrl` are minted per request (a
+// presigned URL, or an S3 descriptor in user-credential transfer mode).
 export interface CustomRule {
   filename: string;
   s3Key: string;
-  downloadUrl?: string;
-  uploadUrl?: string;
+  downloadUrl?: DownloadTarget;
+  uploadUrl?: Exclude<UploadTarget, PresignedPost>;
 }
 
 // REST pages are bounded; callers that need the directory follow every token,
@@ -486,7 +488,11 @@ export const projectsService = {
     api.get<{ customRules: CustomRule[] }>(`/projects/${projectId}/custom-rules`),
   presignCustomRules: (projectId: string, customRules: Array<{ filename: string }>) =>
     api.put<{
-      uploadUrls: Array<{ filename: string; s3Key: string; uploadUrl: string }>;
+      uploadUrls: Array<{
+        filename: string;
+        s3Key: string;
+        uploadUrl: Exclude<UploadTarget, PresignedPost>;
+      }>;
     }>(`/projects/${projectId}/custom-rules`, { customRules, mode: 'presign' }),
   commitCustomRules: (projectId: string, customRules: Array<{ filename: string }>) =>
     api.put<{ saved: boolean }>(`/projects/${projectId}/custom-rules`, {

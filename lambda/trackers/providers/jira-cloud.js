@@ -1020,6 +1020,7 @@ const issueAttachments = async (dependencies, projectKey, resourceId, options = 
   return transferTrackerAttachment({
     attachment,
     uploadUrl: options.uploadUrl,
+    upload: options.upload,
     maxBytes: options.maxBytes,
     request: (init) =>
       jiraFetch(

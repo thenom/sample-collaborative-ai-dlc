@@ -27,14 +27,13 @@ import {
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import {
   S3Client,
-  PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   CopyObjectCommand,
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
+import { createFileTransfers, FileTransferError } from '../shared/file-transfers.js';
 import { Logger } from '@aws-lambda-powertools/logger';
 import {
   BedrockAgentCoreClient,
@@ -242,7 +241,7 @@ import {
 } from './attachments.js';
 import {
   createTrackerAttachmentImporter,
-  createTrackerUploadSigner,
+  createTrackerUploadTarget,
 } from './tracker-attachment-import.js';
 import {
   GATE_CHOICES,
@@ -259,6 +258,7 @@ const { cardinality } = gremlin.process;
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({});
 const s3 = new S3Client({});
+const fileTransfers = createFileTransfers({ s3, createPresignedPost });
 const lambdaClient = new LambdaClient({});
 const agentcore = new BedrockAgentCoreClient({});
 // Failed workspace releases on intent deletion are queued here and retried by
@@ -506,13 +506,13 @@ const ingestAttachmentUpload = async (event) => {
   }
 };
 const composeReportPrefix = (intentId) => `compose-reports/${intentId}/`;
-const signTrackerUpload = createTrackerUploadSigner();
+const trackerUploadTarget = createTrackerUploadTarget();
 const trackerAttachmentImporter = createTrackerAttachmentImporter({
   store,
   s3,
   bucket: ARTIFACTS_BUCKET(),
   ingest: ingestAttachmentUpload,
-  uploadUrl: (key) => signTrackerUpload(ARTIFACTS_BUCKET(), key),
+  uploadTarget: (key) => trackerUploadTarget(ARTIFACTS_BUCKET(), key),
   invokeTracker: async (input) => {
     if (!process.env.TRACKERS_FUNCTION) throw new Error('Tracker import is not configured');
     const result = await lambdaClient.send(
@@ -2607,6 +2607,7 @@ const handleExportIntent = async ({ event, body, projectId, intentId, g, respons
     }
     const exported = await createNativeExport({
       s3,
+      downloadUrl: (target) => fileTransfers.download({ event, ...target }),
       bucket: ARTIFACTS_BUCKET(),
       upstreamRef: exportSource.upstreamRef,
       harness,
@@ -4221,10 +4222,11 @@ const cleanUpUnusedIntentBranches = async (meta) => {
 // verdict. Applying a proposal is a SEPARATE human action (the DRAFT PATCH
 // above / the recompose path), which validates again.
 
-// POST .../compose-report-upload — presigned PUT for an external analysis
+// POST .../compose-report-upload — upload target (presigned PUT or S3
+// descriptor, see shared/file-transfers.js) for an external analysis
 // report (report-mode compose input). DRAFT only; the key is namespaced
 // under this intent so a report can never be smuggled across intents.
-const handleComposeReportUpload = async ({ projectId, intentId, response }) => {
+const handleComposeReportUpload = async ({ event, projectId, intentId, response }) => {
   const meta = await store.getExecution(intentId);
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
@@ -4236,15 +4238,13 @@ const handleComposeReportUpload = async ({ projectId, intentId, response }) => {
     return response(503, { error: 'Report uploads are not configured' });
   }
   const key = `${composeReportPrefix(intentId)}${randomUUID()}.json`;
-  const uploadUrl = await getSignedUrl(
-    s3,
-    new PutObjectCommand({
-      Bucket: ARTIFACTS_BUCKET(),
-      Key: key,
-      ContentType: 'application/json',
-    }),
-    { expiresIn: 300 },
-  );
+  const uploadUrl = await fileTransfers.putUpload({
+    event,
+    bucket: ARTIFACTS_BUCKET(),
+    key,
+    contentType: 'application/json',
+    expiresIn: 300,
+  });
   return response(200, { uploadUrl, key, expiresIn: 300 });
 };
 
@@ -4389,15 +4389,15 @@ const handleAttachmentUpload = async ({
   }
   const uploads = await Promise.all(
     allocated.map(async (attachment) => {
-      const post = await createPresignedPost(s3, {
-        Bucket: ARTIFACTS_BUCKET(),
-        Key: attachment.s3Key,
-        Expires: ATTACHMENT_UPLOAD_TTL_SECONDS,
-        Fields: { 'Content-Type': attachment.mimeType },
-        Conditions: [
-          ['eq', '$Content-Type', attachment.mimeType],
-          ['content-length-range', attachment.size, attachment.size],
-        ],
+      // Promotion re-checks the stored type and size, which a user-credential
+      // PutObject cannot pin up front the way the POST policy does.
+      const post = await fileTransfers.postUpload({
+        event,
+        bucket: ARTIFACTS_BUCKET(),
+        key: attachment.s3Key,
+        contentType: attachment.mimeType,
+        exactSize: attachment.size,
+        expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS,
       });
       return { ...attachment, ...post, expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS };
     }),
@@ -4435,18 +4435,17 @@ const handleListAttachments = async ({ event, projectId, intentId, response }) =
       /['()*]/g,
       (character) => `%${character.charCodeAt(0).toString(16)}`,
     );
-    const url = await getSignedUrl(
-      s3,
-      new GetObjectCommand({
-        Bucket: ARTIFACTS_BUCKET(),
-        Key: file.s3Key,
-        VersionId: file.s3VersionId,
-        ResponseContentType: preview ? file.mimeType : 'application/octet-stream',
-        ResponseContentDisposition: `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`,
-        ResponseCacheControl: 'private, no-store',
-      }),
-      { expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS },
-    );
+    const url = await fileTransfers.download({
+      event,
+      bucket: ARTIFACTS_BUCKET(),
+      key: file.s3Key,
+      versionId: file.s3VersionId,
+      responseContentType: preview ? file.mimeType : 'application/octet-stream',
+      responseContentDisposition: `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`,
+      responseCacheControl: 'private, no-store',
+      filename: file.filename,
+      expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS,
+    });
     return response(200, { url });
   }
   if (humanTaskId)
@@ -8644,7 +8643,7 @@ export const handler = async (event, context) => {
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/compose-report-upload')) {
-      return await handleComposeReportUpload({ projectId, intentId, response });
+      return await handleComposeReportUpload({ event, projectId, intentId, response });
     }
 
     if (intentId && ['GET', 'POST'].includes(httpMethod) && path?.endsWith('/attachments/import')) {
@@ -8789,6 +8788,10 @@ export const handler = async (event, context) => {
   } catch (error) {
     if (error?.code === 'STAGE_PERMISSION_DENIED')
       return response(403, { error: error.message, code: error.code });
+    if (error instanceof FileTransferError) {
+      if (error.statusCode >= 500) logger.error('file transfer unavailable', error);
+      return response(error.statusCode, { error: error.message });
+    }
     if (error?.code === 'YJS_CLEANUP_PENDING')
       return response(409, {
         error: 'Collaboration cleanup is in progress. Retry deletion shortly.',

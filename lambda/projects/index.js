@@ -39,13 +39,11 @@ import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { BedrockAgentCoreClient } from '@aws-sdk/client-bedrock-agentcore';
 import {
   S3Client,
-  PutObjectCommand,
-  GetObjectCommand,
   HeadObjectCommand,
   ListObjectVersionsCommand,
   DeleteObjectsCommand,
 } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createFileTransfers, FileTransferError } from '../shared/file-transfers.js';
 import { Logger } from '@aws-lambda-powertools/logger';
 import nodePath from 'node:path';
 import { buildResponse } from '../shared/response.js';
@@ -1220,7 +1218,15 @@ const purgeS3Object = async (s3, bucket, key) => {
   }
 };
 
-const handleProjectCustomRules = async (g, response, httpMethod, projectId, userId, body) => {
+const handleProjectCustomRules = async (
+  g,
+  response,
+  httpMethod,
+  projectId,
+  userId,
+  body,
+  event,
+) => {
   if (!userId) return response(401, { error: 'Unauthorized' });
 
   // Read (GET) is open to any project member so they can see which steering
@@ -1236,6 +1242,7 @@ const handleProjectCustomRules = async (g, response, httpMethod, projectId, user
   const artifactsBucket = process.env.ARTIFACTS_BUCKET;
   const region = process.env.AWS_REGION || 'us-east-1';
   const s3 = new S3Client({ region });
+  const transfers = createFileTransfers({ s3 });
 
   if (httpMethod === 'GET') {
     const result = await g.V().has('Project', 'id', projectId).valueMap('custom_rules').next();
@@ -1254,13 +1261,18 @@ const handleProjectCustomRules = async (g, response, httpMethod, projectId, user
         if (!canEdit) return { filename: doc.filename };
         if (!doc.s3Key || !artifactsBucket) return doc;
         try {
-          const downloadUrl = await getSignedUrl(
-            s3,
-            new GetObjectCommand({ Bucket: artifactsBucket, Key: doc.s3Key }),
-            { expiresIn: 3600 },
-          );
+          const downloadUrl = await transfers.download({
+            event,
+            bucket: artifactsBucket,
+            key: doc.s3Key,
+            contentType: 'text/markdown',
+            filename: doc.filename,
+            expiresIn: 3600,
+          });
           return { ...doc, downloadUrl };
-        } catch {
+        } catch (err) {
+          // Missing user credentials fail the request, not one file.
+          if (err instanceof FileTransferError) throw err;
           return doc;
         }
       }),
@@ -1310,17 +1322,16 @@ const handleProjectCustomRules = async (g, response, httpMethod, projectId, user
       const uploadUrls = [];
       for (const doc of docs) {
         try {
-          const uploadUrl = await getSignedUrl(
-            s3,
-            new PutObjectCommand({
-              Bucket: artifactsBucket,
-              Key: doc.s3Key,
-              ContentType: 'text/markdown',
-            }),
-            { expiresIn: 3600 },
-          );
+          const uploadUrl = await transfers.putUpload({
+            event,
+            bucket: artifactsBucket,
+            key: doc.s3Key,
+            contentType: 'text/markdown',
+            expiresIn: 3600,
+          });
           uploadUrls.push({ filename: doc.filename, s3Key: doc.s3Key, uploadUrl });
         } catch (err) {
+          if (err instanceof FileTransferError) throw err;
           logger.error('Failed to generate presigned URL', {
             s3Key: doc.s3Key,
             error: err,
@@ -1765,7 +1776,15 @@ export const handler = async (event, context) => {
     }
     // Route: /projects/{projectId}/custom-rules
     if (projectId && /\/custom-rules(\/|$)/.test(requestPath)) {
-      return await handleProjectCustomRules(g, response, httpMethod, projectId, userId, body);
+      return await handleProjectCustomRules(
+        g,
+        response,
+        httpMethod,
+        projectId,
+        userId,
+        body,
+        event,
+      );
     }
     if (projectId && /\/environment\/?$/.test(requestPath)) {
       return await handleProjectEnvironment(g, response, httpMethod, projectId, userId, body);

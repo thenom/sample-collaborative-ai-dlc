@@ -6,6 +6,7 @@ import {
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { userCredentialTransfers } from '../shared/file-transfers.js';
 import {
   MAX_ATTACHMENT_BYTES,
   ATTACHMENT_UPLOAD_TTL_SECONDS,
@@ -17,12 +18,23 @@ import {
 
 // The bytes arrive later from the provider. The SDK's default checksum
 // calculation would sign the checksum of an empty body into this upload URL.
-export const createTrackerUploadSigner = (options = {}) => {
+// Deployments that deny presigned S3 requests (FILE_TRANSFER_MODE=
+// user-credentials) hand the provider Lambda the bucket and key instead, and
+// it writes the object with its own role.
+export const createTrackerUploadTarget = (options = {}, env = process.env) => {
   const client = new S3Client({ ...options, requestChecksumCalculation: 'WHEN_REQUIRED' });
-  return (bucket, key) =>
-    getSignedUrl(client, new PutObjectCommand({ Bucket: bucket, Key: key }), {
-      expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS,
-    });
+  return async (bucket, key) =>
+    userCredentialTransfers(env)
+      ? { upload: { bucket, key } }
+      : {
+          uploadUrl: await getSignedUrl(
+            client,
+            new PutObjectCommand({ Bucket: bucket, Key: key }),
+            {
+              expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS,
+            },
+          ),
+        };
 };
 
 export const createTrackerAttachmentImporter = ({
@@ -30,7 +42,7 @@ export const createTrackerAttachmentImporter = ({
   s3,
   bucket,
   invokeTracker,
-  uploadUrl,
+  uploadTarget,
   ingest,
 }) => {
   const request = (meta, userId, options = {}) =>
@@ -71,7 +83,7 @@ export const createTrackerAttachmentImporter = ({
     try {
       const downloaded = await request(meta, userId, {
         attachmentId: id,
-        uploadUrl: await uploadUrl(temporaryKey),
+        ...(await uploadTarget(temporaryKey)),
         maxBytes: MAX_ATTACHMENT_BYTES,
       });
       if (downloaded.status !== 'downloaded') return downloaded;

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '@aws-lambda-powertools/logger';
+import { mockClient } from 'aws-sdk-client-mock';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { bindingKeyFor, invalidationReasonForError } from '../../shared/source-control-bindings.js';
 import { operateAzureBoards } from '../azure-boards.js';
 import { azureHtmlToMarkdown } from '../azure-boards-markdown.js';
@@ -302,6 +304,37 @@ describe('Azure Boards source-control operations', () => {
       size: 5,
       versionId: 'v1',
     });
+  });
+
+  it('writes an attachment to a bucket and key with its own S3 client', async () => {
+    const s3 = mockClient(S3Client);
+    s3.on(PutObjectCommand).resolves({ VersionId: 'v2' });
+    const { run } = harness((url, init) => {
+      if (url.pathname.endsWith('/workitems/12')) {
+        return response({
+          ...row(12),
+          relations: [
+            {
+              rel: 'AttachedFile',
+              attributes: { name: 'brief.txt' },
+              url: `https://dev.azure.com/acme/_apis/wit/attachments/${attachmentId}`,
+            },
+          ],
+        });
+      }
+      expect(init?.method).not.toBe('PUT');
+      return new Response('brief', { headers: { 'content-type': 'text/plain' } });
+    });
+    const upload = { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/u' };
+    await expect(
+      run('issue-attachments', { number: 12, attachmentId, upload, maxBytes: 5 }),
+    ).resolves.toMatchObject({ status: 'downloaded', versionId: 'v2' });
+    expect(s3.commandCalls(PutObjectCommand)[0].args[0].input).toMatchObject({
+      Bucket: 'artifacts',
+      Key: upload.key,
+      ContentType: 'text/plain',
+    });
+    s3.restore();
   });
 
   it('names pasted images in the issue text and imports them once across all three fields', async () => {

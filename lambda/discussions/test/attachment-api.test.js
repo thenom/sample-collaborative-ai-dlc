@@ -4,6 +4,8 @@ import { ddb, s3, query } from '../clients.js';
 import { authorizeScope } from '../services.js';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { mockClient } from 'aws-sdk-client-mock';
+import { AssumeRoleWithWebIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import {
   attachmentStore,
   cleanupAbandonedDiscussionAttachments,
@@ -748,5 +750,104 @@ describe('discussion attachment API', () => {
       else expect(result.content).toBe('Requirements');
     }
     expect((await handler(event())).statusCode).toBe(503);
+  });
+});
+
+describe('discussion files with user-credential transfers', () => {
+  const sts = mockClient(STSClient);
+  const headers = { authorization: 'Bearer member-id-token' };
+  const stsCalls = () => sts.commandCalls(AssumeRoleWithWebIdentityCommand);
+  beforeEach(() => {
+    sts.reset();
+    sts.on(AssumeRoleWithWebIdentityCommand).resolves({
+      Credentials: {
+        AccessKeyId: 'ASIADISCUSS',
+        SecretAccessKey: 'secret',
+        SessionToken: 'session',
+        Expiration: new Date('2026-01-01T00:15:00.000Z'),
+      },
+    });
+    vi.stubEnv('FILE_TRANSFER_MODE', 'user-credentials');
+    vi.stubEnv('FILE_TRANSFER_ROLE_ARN', 'arn:aws:iam::000000000000:role/file-transfer');
+    vi.stubEnv('AWS_REGION', 'eu-west-1');
+  });
+
+  it('returns a PutObject descriptor for its own scoped staging key', async () => {
+    const response = await handler(event('', { headers }));
+    expect(response.statusCode).toBe(200);
+    const key = `discussion-attachments/staging/i1/d1/${attachmentId}.pdf`;
+    expect(JSON.parse(response.body)).toEqual({
+      method: 'S3',
+      operation: 'PutObject',
+      bucket: 'files',
+      key,
+      region: 'eu-west-1',
+      contentType: 'application/pdf',
+      credentials: {
+        accessKeyId: 'ASIADISCUSS',
+        secretAccessKey: 'secret',
+        sessionToken: 'session',
+        expiration: '2026-01-01T00:15:00.000Z',
+      },
+      expiresIn: 300,
+    });
+    expect(JSON.parse(stsCalls()[0].args[0].input.Policy).Statement[0].Resource).toBe(
+      `arn:aws:s3:::files/${key}`,
+    );
+    expect(createPresignedPost).not.toHaveBeenCalled();
+  });
+
+  it('returns a GetObject descriptor with the saved name and type', async () => {
+    const stored = { ...readyFile(), mimeType: 'image/png', filename: 'design.png' };
+    vi.spyOn(attachmentStore, 'read').mockResolvedValue({ files: [stored] });
+    vi.mocked(query)
+      .mockResolvedValueOnce(new Map([['id', ['d1']]]))
+      .mockResolvedValueOnce(stored);
+    const response = await handler(
+      event('/{attachmentId}/download', {
+        httpMethod: 'GET',
+        headers,
+        queryStringParameters: { messageId: 'dm-message', preview: 'true' },
+      }),
+    );
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body)).toMatchObject({
+      url: {
+        method: 'S3',
+        operation: 'GetObject',
+        key: stored.s3Key,
+        versionId: stored.s3VersionId,
+        contentType: 'image/png',
+        filename: 'design.png',
+      },
+      expiresIn: 300,
+    });
+    expect(getSignedUrl).not.toHaveBeenCalled();
+  });
+
+  it('denies viewers and unauthorised messages before calling STS', async () => {
+    vi.mocked(authorizeScope).mockResolvedValueOnce({ projectId: 'p1', role: 'viewer' });
+    expect((await handler(event('', { headers }))).statusCode).toBe(403);
+    vi.spyOn(attachmentStore, 'read').mockResolvedValue({ files: [readyFile()] });
+    vi.mocked(query)
+      .mockResolvedValueOnce(new Map([['id', ['d1']]]))
+      .mockResolvedValueOnce(null);
+    const denied = await handler(
+      event('/{attachmentId}/download', {
+        httpMethod: 'GET',
+        headers,
+        queryStringParameters: { messageId: 'dm-other' },
+      }),
+    );
+    expect(denied.statusCode).toBe(404);
+    expect(stsCalls()).toHaveLength(0);
+  });
+
+  it('answers 401 without a token and 503 when STS refuses', async () => {
+    expect((await handler(event(''))).statusCode).toBe(401);
+    expect(stsCalls()).toHaveLength(0);
+    sts.on(AssumeRoleWithWebIdentityCommand).rejects(new Error('AccessDenied'));
+    expect((await handler(event('', { headers }))).statusCode).toBe(503);
+    expect(createPresignedPost).not.toHaveBeenCalled();
   });
 });

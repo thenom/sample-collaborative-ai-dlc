@@ -13,6 +13,9 @@ vi.mock('@/services/intents', () => ({
   },
 }));
 
+const sendFileUpload = vi.hoisted(() => vi.fn());
+vi.mock('@/services/file-transfers', () => ({ sendFileUpload }));
+
 import { ComposePanel } from './ComposePanel';
 import { aidlcSettingsFromComposeProposal } from '@/lib/aidlcSettings';
 import type { ComposeSession } from '@/services/intents';
@@ -149,5 +152,44 @@ describe('aidlcSettingsFromComposeProposal', () => {
 
   it('returns nothing for a proposal that proposed no setting', () => {
     expect(aidlcSettingsFromComposeProposal({})).toEqual({});
+  });
+});
+
+describe('ComposePanel — report upload', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    listComposes.mockResolvedValue({ composes: [] });
+    compose.mockResolvedValue(session({}));
+    sendFileUpload.mockResolvedValue(undefined);
+  });
+
+  it('sends the report to the returned target, then composes from its key', async () => {
+    const target = { method: 'S3', operation: 'PutObject', key: 'compose-reports/i1/r.json' };
+    composeReportUpload.mockResolvedValue({ uploadUrl: target, key: 'compose-reports/i1/r.json' });
+    renderPanel();
+    const report = new File(['{}'], 'report.json', { type: 'application/json' });
+    await userEvent.upload(screen.getByTestId('compose-report-file'), report);
+    await waitFor(() =>
+      expect(compose).toHaveBeenCalledWith(
+        'p1',
+        'i1',
+        expect.objectContaining({ reportKey: 'compose-reports/i1/r.json' }),
+      ),
+    );
+    expect(sendFileUpload).toHaveBeenCalledWith(target, report, {
+      contentType: 'application/json',
+    });
+  });
+
+  it('does not compose when the report upload fails', async () => {
+    composeReportUpload.mockResolvedValue({ uploadUrl: 'https://bucket.example/put', key: 'k' });
+    sendFileUpload.mockRejectedValue(new Error('File upload failed'));
+    renderPanel();
+    await userEvent.upload(
+      screen.getByTestId('compose-report-file'),
+      new File(['{}'], 'report.json', { type: 'application/json' }),
+    );
+    await waitFor(() => expect(screen.getByText('Report upload failed')).toBeInTheDocument());
+    expect(compose).not.toHaveBeenCalled();
   });
 });

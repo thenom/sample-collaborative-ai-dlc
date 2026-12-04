@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { intentsService, type ComposeSession } from '@/services/intents';
+import { sendFileUpload } from '@/services/file-transfers';
 import { CHOOSABLE_SCOPE_SETTINGS, type AidlcSettingValue } from '@/lib/aidlcSettings';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -119,12 +120,9 @@ export function ComposePanel({ projectId, intentId, agentCli, disabled, onApply 
     setError(null);
     try {
       const { uploadUrl, key } = await intentsService.composeReportUpload(projectId, intentId);
-      const put = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: await file.text(),
+      await sendFileUpload(uploadUrl, file, { contentType: 'application/json' }).catch((cause) => {
+        throw new Error('Report upload failed', { cause });
       });
-      if (!put.ok) throw new Error(`report upload failed (${put.status})`);
       await startCompose({ reportKey: key });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Report upload failed');

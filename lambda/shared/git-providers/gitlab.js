@@ -510,6 +510,7 @@ const issueAttachments = async (ctx, repoId, args) => {
   return transferTrackerAttachment({
     attachment,
     uploadUrl: args.uploadUrl,
+    upload: args.upload,
     maxBytes: args.maxBytes,
     fetchImpl: ctx.fetchImpl || fetch,
     request: (options) =>

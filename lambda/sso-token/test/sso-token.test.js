@@ -219,3 +219,67 @@ describe('recorded SSO claims', () => {
     expect(recordSsoClaims).not.toHaveBeenCalled();
   });
 });
+
+describe('source identity claim', () => {
+  const SOURCE_IDENTITY = 'https://aws.amazon.com/source_identity';
+  const localSignIn = (userAttributes) => ({ request: { userAttributes }, response: {} });
+
+  beforeEach(() => vi.stubEnv('SOURCE_IDENTITY_CLAIM', 'true'));
+
+  it('adds the email of a local user', async () => {
+    const event = localSignIn({ sub: 'local-sub', email: 'local.user@example.com' });
+    await handler(event);
+    expect(event.response.claimsOverrideDetails).toEqual({
+      claimsToAddOrOverride: { [SOURCE_IDENTITY]: 'local.user@example.com' },
+    });
+  });
+
+  it('falls back to the subject when the email is not a valid source identity', async () => {
+    const event = localSignIn({ sub: 'local-sub', email: "o'brien@example.com" });
+    await handler(event);
+    expect(event.response.claimsOverrideDetails.claimsToAddOrOverride).toEqual({
+      [SOURCE_IDENTITY]: 'local-sub',
+    });
+  });
+
+  it('falls back to the subject when the email is longer than 64 characters', async () => {
+    const event = localSignIn({ sub: 'local-sub', email: `${'a'.repeat(60)}@example.com` });
+    await handler(event);
+    expect(event.response.claimsOverrideDetails.claimsToAddOrOverride[SOURCE_IDENTITY]).toBe(
+      'local-sub',
+    );
+  });
+
+  it('keeps the SSO claims and groups of a federated user', async () => {
+    vi.stubEnv('SSO_ROLE_CONFIG', JSON.stringify(config));
+    const event = localSignIn({
+      sub: 'user-1',
+      email: 'fed@example.com',
+      identities,
+      'custom:sso_roles': '[aidlc-user,aidlc-admin]',
+    });
+    await handler(event);
+    expect(event.response.claimsOverrideDetails).toEqual({
+      claimsToAddOrOverride: {
+        'custom:identity_provider': 'EnterpriseOIDC',
+        'custom:role_source': 'sso',
+        [SOURCE_IDENTITY]: 'fed@example.com',
+      },
+      groupOverrideDetails: { groupsToOverride: ['platform-admin'] },
+    });
+  });
+
+  it('still denies a federated user who fails the access gate', async () => {
+    vi.stubEnv('SSO_ROLE_CONFIG', JSON.stringify(config));
+    await expect(
+      handler(localSignIn({ sub: 'user-1', identities, 'custom:sso_roles': 'other' })),
+    ).rejects.toThrow('SSO_ACCESS_DENIED');
+  });
+
+  it('adds nothing when the claim is not enabled', async () => {
+    vi.stubEnv('SOURCE_IDENTITY_CLAIM', '');
+    const event = localSignIn({ sub: 'local-sub', email: 'local.user@example.com' });
+    expect(await handler(event)).toBe(event);
+    expect(event.response).toEqual({});
+  });
+});

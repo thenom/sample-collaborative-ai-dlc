@@ -12,6 +12,11 @@ vi.mock('./api', () => ({
   ApiError: class ApiError extends Error {},
 }));
 
+const resolveDownloadUrl = vi.hoisted(() =>
+  vi.fn(async (target: unknown) => (typeof target === 'string' ? target : 'blob:local/1')),
+);
+vi.mock('./file-transfers', () => ({ resolveDownloadUrl }));
+
 import {
   discussionBasePath,
   discussionScopeId,
@@ -129,5 +134,20 @@ describe('discussionsService routes both scopes through the base path', () => {
         command: 'summarize',
       }),
     ).rejects.toThrow(/v2 intent/);
+  });
+});
+
+describe('discussion file downloads', () => {
+  it('resolves a descriptor to a page URL and keeps a presigned URL', async () => {
+    get.mockResolvedValueOnce({ url: { method: 'S3', operation: 'GetObject' }, expiresIn: 300 });
+    expect(await discussionsService.downloadAttachment(INTENT, 'd1', 'm1', 'a1', true)).toEqual({
+      url: 'blob:local/1',
+      expiresIn: 300,
+    });
+    get.mockResolvedValueOnce({ url: 'https://bucket.example/get', expiresIn: 300 });
+    expect(await discussionsService.downloadAttachment(INTENT, 'd1', 'm1', 'a1')).toEqual({
+      url: 'https://bucket.example/get',
+      expiresIn: 300,
+    });
   });
 });

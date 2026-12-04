@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import archiver from 'archiver';
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import yaml from 'js-yaml';
 import {
   MAX_DISTRIBUTION_BYTES,
@@ -15,6 +14,7 @@ import { isCommitSha } from '../shared/aidlc-ref.js';
 import { normalizeAidlcFrontmatter } from '../shared/aidlc-compatibility.js';
 import { profileFor } from '../shared/aidlc-compatibility-profiles.js';
 import { releaseDistributionKeys } from '../shared/release-distributions.js';
+import { createFileTransfers } from '../shared/file-transfers.js';
 
 const MAX_EXPORT_BYTES = 100 * 1024 * 1024;
 const DOWNLOAD_TTL_SECONDS = 15 * 60;
@@ -722,7 +722,9 @@ const createNativeExport = async ({
   harness,
   projection,
   now = new Date().toISOString(),
-  presign = getSignedUrl,
+  // The archive download target: a presigned URL, or in user-credentials mode
+  // a GetObject descriptor, which needs the caller's request event bound in.
+  downloadUrl = createFileTransfers({ s3 }).download,
   warnings = [],
   sourceCheckpoint = null,
   validateSnapshot = null,
@@ -842,15 +844,14 @@ const createNativeExport = async ({
       },
     }),
   );
-  const downloadUrl = await presign(
-    s3,
-    new GetObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      ResponseContentDisposition: `attachment; filename="${projected.recordDir}-${harness}.zip"`,
-    }),
-    { expiresIn: DOWNLOAD_TTL_SECONDS },
-  );
+  const signedDownloadUrl = await downloadUrl({
+    bucket,
+    key,
+    responseContentDisposition: `attachment; filename="${projected.recordDir}-${harness}.zip"`,
+    contentType: 'application/zip',
+    filename: `${projected.recordDir}-${harness}.zip`,
+    expiresIn: DOWNLOAD_TTL_SECONDS,
+  });
   const syncCommand = workspaceSyncCommand({ distributionFiles, harness });
   const setupMode =
     projected.manifest.repositories.length === 0
@@ -863,7 +864,7 @@ const createNativeExport = async ({
   return {
     exportId,
     filename: `${projected.recordDir}-${harness}.zip`,
-    downloadUrl,
+    downloadUrl: signedDownloadUrl,
     expiresAt: new Date(Date.parse(now) + DOWNLOAD_TTL_SECONDS * 1000).toISOString(),
     warnings: effectiveWarnings,
     ...(sourceCheckpoint ? { checkpoint: sourceCheckpoint } : {}),

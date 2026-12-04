@@ -1,4 +1,10 @@
 import { api, ApiError } from './api';
+import {
+  resolveDownloadUrl,
+  type DownloadTarget,
+  type PresignedPost,
+  type S3Transfer,
+} from './file-transfers';
 import type { AgentCli } from './projects';
 
 // Discussions service — typed client for lambda/discussions.
@@ -223,7 +229,7 @@ export const discussionsService = {
     discussionId: string,
     input: { attachmentId: string; filename: string; mimeType: string; size: number },
   ) =>
-    api.post<{ url: string; fields: Record<string, string>; attachment?: DiscussionFile }>(
+    api.post<(PresignedPost | S3Transfer) & { attachment?: DiscussionFile }>(
       `${attachmentBasePath(scope, discussionId)}/attachments`,
       input,
     ),
@@ -243,9 +249,11 @@ export const discussionsService = {
     attachmentId: string,
     preview = false,
   ) =>
-    api.get<{ url: string; expiresIn: number }>(
-      `${attachmentBasePath(scope, discussionId)}/attachments/${encodeURIComponent(attachmentId)}/download?${new URLSearchParams({ messageId, preview: String(preview) })}`,
-    ),
+    api
+      .get<{ url: DownloadTarget; expiresIn: number }>(
+        `${attachmentBasePath(scope, discussionId)}/attachments/${encodeURIComponent(attachmentId)}/download?${new URLSearchParams({ messageId, preview: String(preview) })}`,
+      )
+      .then(async (result) => ({ ...result, url: await resolveDownloadUrl(result.url) })),
   listArtifacts: (scope: DiscussionScope, discussionId: string) =>
     api.get<Array<{ artifactId: string; logicalKey?: string; title: string }>>(
       `${attachmentBasePath(scope, discussionId)}/artifact-references`,

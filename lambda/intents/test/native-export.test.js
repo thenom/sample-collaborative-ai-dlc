@@ -738,7 +738,7 @@ ${RA_OUTPUTS}
         bucket: 'artifacts',
         harness: 'codex',
         now: '2026-08-11T12:00:00.000Z',
-        presign: vi.fn().mockResolvedValue('https://download.example/export.zip'),
+        downloadUrl: vi.fn().mockResolvedValue('https://download.example/export.zip'),
         projection: {
           intent: {
             projectId: 'project-1',
@@ -1067,7 +1067,7 @@ ${RA_OUTPUTS}
         upstreamRef: REF,
         harness: 'codex',
         now: '2026-08-11T12:00:00.000Z',
-        presign: vi.fn().mockResolvedValue('https://download.example/export.zip'),
+        downloadUrl: vi.fn().mockResolvedValue('https://download.example/export.zip'),
         projection: {
           intent: {
             projectId: 'project-1',
@@ -1111,7 +1111,7 @@ ${RA_OUTPUTS}
         };
       }),
     };
-    const presign = vi.fn().mockResolvedValue('https://download.example/export.zip');
+    const downloadUrl = vi.fn().mockResolvedValue('https://download.example/export.zip');
     const sourceCheckpoint = {
       checkpointId: 'checkpoint-abc',
       createdAt: '2026-08-11T11:30:00.000Z',
@@ -1123,7 +1123,7 @@ ${RA_OUTPUTS}
       upstreamRef: REF,
       harness: 'codex',
       now: '2026-08-11T12:00:00.000Z',
-      presign,
+      downloadUrl,
       sourceCheckpoint,
       warnings: ['Existing warning.'],
       projection: {
@@ -1195,6 +1195,14 @@ ${RA_OUTPUTS}
     expect(puts).toHaveLength(1);
     expect(puts[0].Key).toMatch(/^workflow-exports\/intent-1\/.+\.zip$/);
     expect(puts[0].Body.subarray(0, 2).toString()).toBe('PK');
+    expect(downloadUrl).toHaveBeenCalledWith({
+      bucket: 'artifacts',
+      key: puts[0].Key,
+      responseContentDisposition: 'attachment; filename="260811-payment-service-codex.zip"',
+      contentType: 'application/zip',
+      filename: '260811-payment-service-codex.zip',
+      expiresIn: 900,
+    });
   });
 
   it('exports a preloaded distribution without reading or fetching an official one', async () => {
@@ -1214,7 +1222,7 @@ ${RA_OUTPUTS}
       upstreamRef: '3333333333333333333333333333333333333333',
       harness: 'codex',
       now: '2026-08-11T12:00:00.000Z',
-      presign: vi.fn().mockResolvedValue('https://download.example/export.zip'),
+      downloadUrl: vi.fn().mockResolvedValue('https://download.example/export.zip'),
       preloadedDistribution: { files: distributionFiles, workspaceLayout: 'spaces' },
       projection: {
         intent: {
@@ -1292,7 +1300,7 @@ ${RA_OUTPUTS}
       upstreamRef: REF,
       harness: 'codex',
       now: '2026-08-11T12:00:00.000Z',
-      presign: vi.fn().mockResolvedValue('https://download.example/export.zip'),
+      downloadUrl: vi.fn().mockResolvedValue('https://download.example/export.zip'),
       projection: {
         intent: {
           projectId: 'project-1',

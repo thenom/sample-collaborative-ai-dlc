@@ -372,6 +372,26 @@ describe('internal issue attachment import', () => {
     });
   });
 
+  it('passes a bucket and key upload target to the provider', async () => {
+    const { projectId, bindingId } = await seedProjectAndBinding();
+    lambdaMock.on(InvokeCommand).resolves(sourceControlResponse({ status: 'downloaded' }));
+    const upload = { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/u' };
+    await handler({
+      action: 'issue-attachments',
+      projectId,
+      bindingId,
+      userId: 'user-1',
+      resourceId: '42',
+      attachmentId: 'a1',
+      upload,
+      maxBytes: 5,
+    });
+    const payload = JSON.parse(
+      Buffer.from(lambdaMock.commandCalls(InvokeCommand).at(-1).args[0].input.Payload).toString(),
+    );
+    expect(payload.args).toMatchObject({ number: '42', attachmentId: 'a1', upload, maxBytes: 5 });
+  });
+
   it('refuses an internal request for a project the user cannot access', async () => {
     const { projectId, bindingId } = await seedProjectAndBinding();
     const before = lambdaMock.commandCalls(InvokeCommand).length;

@@ -1,12 +1,11 @@
 import {
   CopyObjectCommand,
   DeleteObjectCommand,
-  GetObjectCommand,
   HeadObjectCommand,
   PutObjectTaggingCommand,
 } from '@aws-sdk/client-s3';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createFileTransfers } from '../shared/file-transfers.js';
 import {
   createDiscussionAttachmentStore,
   discussionAttachmentKey,
@@ -39,6 +38,7 @@ import { Logger } from '@aws-lambda-powertools/logger';
 import { authorizedDiscussionFile } from '../shared/discussion-attachment-access.js';
 
 export const attachmentStore = createDiscussionAttachmentStore({ ddb });
+const fileTransfers = createFileTransfers({ s3, createPresignedPost });
 const logger = new Logger({ persistentKeys: { component: 'discussion-attachments' } });
 const bucket = () => process.env.ARTIFACTS_BUCKET;
 const fail = (status, message) => {
@@ -347,21 +347,21 @@ const reserveAttachment = async (event, scope, caller, res) => {
     status: 'uploading',
   });
   if (file.status === 'ready') return res(200, { attachment: fileReference(file) });
-  const post = await createPresignedPost(s3, {
-    Bucket: bucket(),
-    Key: discussionAttachmentKey(
+  // The commit step re-checks the uploaded size and type, which a
+  // user-credential PutObject cannot pin up front.
+  const post = await fileTransfers.postUpload({
+    event,
+    bucket: bucket(),
+    key: discussionAttachmentKey(
       'staging',
       scope.intentId,
       discussionId,
       file.attachmentId,
       file.extension,
     ),
-    Expires: DISCUSSION_UPLOAD_SECONDS,
-    Fields: { 'Content-Type': file.mimeType },
-    Conditions: [
-      ['eq', '$Content-Type', file.mimeType],
-      ['content-length-range', file.size, file.size],
-    ],
+    contentType: file.mimeType,
+    exactSize: file.size,
+    expiresIn: DISCUSSION_UPLOAD_SECONDS,
   });
   return res(200, { ...post, expiresIn: DISCUSSION_UPLOAD_SECONDS });
 };
@@ -450,18 +450,17 @@ const downloadAttachment = async (event, scope, attachmentId, res) => {
     /['()*]/g,
     (character) => `%${character.charCodeAt(0).toString(16)}`,
   );
-  const url = await getSignedUrl(
-    s3,
-    new GetObjectCommand({
-      Bucket: bucket(),
-      Key: readable.s3Key,
-      VersionId: readable.s3VersionId,
-      ResponseContentType: preview ? readable.mimeType : 'application/octet-stream',
-      ResponseContentDisposition: `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`,
-      ResponseCacheControl: 'private, no-store',
-    }),
-    { expiresIn: DISCUSSION_UPLOAD_SECONDS },
-  );
+  const url = await fileTransfers.download({
+    event,
+    bucket: bucket(),
+    key: readable.s3Key,
+    versionId: readable.s3VersionId,
+    responseContentType: preview ? readable.mimeType : 'application/octet-stream',
+    responseContentDisposition: `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`,
+    responseCacheControl: 'private, no-store',
+    filename: readable.filename,
+    expiresIn: DISCUSSION_UPLOAD_SECONDS,
+  });
   return res(200, { url, expiresIn: DISCUSSION_UPLOAD_SECONDS });
 };
 

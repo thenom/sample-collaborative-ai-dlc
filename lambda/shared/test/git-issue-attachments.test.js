@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mockClient } from 'aws-sdk-client-mock';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import github from '../git-providers/github.js';
 import gitlab from '../git-providers/gitlab.js';
 
@@ -206,6 +208,39 @@ describe('Git issue attachment providers', () => {
     expect(request[1].headers.Authorization).toContain('test-token');
     expect(fetchImpl.mock.calls.at(-1)[1].headers).not.toHaveProperty('Authorization');
   });
+
+  it.each([
+    ['GitHub', github, '[Spec](https://github.com/user-attachments/files/123/spec.pdf)'],
+    ['GitLab', gitlab, '[Spec](/uploads/0123456789abcdef0123456789abcdef/spec.pdf)'],
+  ])(
+    'writes a %s file to a bucket and key with its own S3 client',
+    async (_name, provider, body) => {
+      const s3 = mockClient(S3Client);
+      s3.on(PutObjectCommand).resolves({ VersionId: 'v2' });
+      const fetchImpl = vi.fn(async (url, options) => {
+        if (url.endsWith('/issues/42'))
+          return json({ number: 42, iid: 42, body, description: body, labels: [], user: {} });
+        if (url.includes('/comments?') || url.includes('/notes?')) return json([]);
+        if (options?.method === 'PUT') throw new Error('No URL upload expected');
+        return new Response('pdf-bytes', { headers: { 'content-type': 'application/pdf' } });
+      });
+      const ctx = { token: 'test-token', fetchImpl };
+      const { attachments } = await provider.issueAttachments(ctx, 'acme/app', { number: 42 });
+      const result = await provider.issueAttachments(ctx, 'acme/app', {
+        number: 42,
+        attachmentId: attachments[0].id,
+        maxBytes: 100,
+        upload: { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/u' },
+      });
+      expect(result).toMatchObject({ status: 'downloaded', versionId: 'v2', size: 9 });
+      expect(s3.commandCalls(PutObjectCommand)[0].args[0].input).toMatchObject({
+        Bucket: 'artifacts',
+        Key: 'intent-attachments/staging/i/imports/u',
+        ContentType: 'application/pdf',
+      });
+      s3.restore();
+    },
+  );
 
   it.each([github, gitlab])(
     'rejects an issue number that could escape the bound API path (%s)',

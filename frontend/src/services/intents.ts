@@ -1,5 +1,12 @@
 import type { AidlcSettingValue } from '../lib/aidlcSettings';
 import { api, type ApiGetOptions } from './api';
+import {
+  resolveDownloadUrl,
+  type DownloadTarget,
+  type PresignedPost,
+  type S3Transfer,
+  type UploadTarget,
+} from './file-transfers';
 import { refreshAfterWrite } from '../lib/afterWrite';
 import { qk } from '../lib/queryKeys';
 import type { AgentCli, ConversationLanguage } from './projects';
@@ -222,16 +229,16 @@ export type TrackerAttachmentImportResult =
   | { status: 'imported'; attachment: IntentAttachment }
   | { status: 'skipped' | 'failed'; reason: string };
 
-export interface IntentAttachmentUpload {
+// The reserved attachment and its upload target: a presigned POST form, or
+// an S3 descriptor when the deployment uses user-credential transfers.
+export type IntentAttachmentUpload = {
   attachmentId: string;
   filename: string;
   mimeType: string;
   size: number;
   s3Key: string;
-  url: string;
-  fields: Record<string, string>;
   expiresIn: number;
-}
+} & (PresignedPost | S3Transfer);
 
 export interface NativeWorkflowExport {
   exportId: string;
@@ -1381,9 +1388,10 @@ export const intentsService = {
       ? api.get<{ composes: ComposeSession[] }>(path, options)
       : api.get<{ composes: ComposeSession[] }>(path);
   },
-  // Presigned PUT for an external analysis report (report-mode input).
+  // Upload target (presigned PUT or S3 descriptor) for an external analysis
+  // report (report-mode input).
   composeReportUpload: (projectId: string, intentId: string) =>
-    api.post<{ uploadUrl: string; key: string; expiresIn: number }>(
+    api.post<{ uploadUrl: Exclude<UploadTarget, PresignedPost>; key: string; expiresIn: number }>(
       `/projects/${projectId}/intents/${intentId}/compose-report-upload`,
       {},
     ),
@@ -1402,9 +1410,11 @@ export const intentsService = {
     attachmentId: string,
     preview = false,
   ) =>
-    api.get<{ url: string }>(
-      `/projects/${projectId}/intents/${intentId}/attachments?download=${encodeURIComponent(attachmentId)}${preview ? '&preview=true' : ''}`,
-    ),
+    api
+      .get<{ url: DownloadTarget }>(
+        `/projects/${projectId}/intents/${intentId}/attachments?download=${encodeURIComponent(attachmentId)}${preview ? '&preview=true' : ''}`,
+      )
+      .then(async ({ url }) => ({ url: await resolveDownloadUrl(url) })),
   trackerAttachments: (projectId: string, intentId: string) =>
     api.get<{ attachments?: TrackerAttachmentCandidate[]; reason?: string }>(
       `/projects/${projectId}/intents/${intentId}/attachments/import`,
@@ -1463,10 +1473,15 @@ export const intentsService = {
   cancel: (projectId: string, intentId: string) =>
     listWrite(projectId, api.post<Intent>(`/projects/${projectId}/intents/${intentId}/cancel`, {})),
   exportWorkflow: (projectId: string, intentId: string, harness?: NativeExportHarness) =>
-    api.post<NativeWorkflowExport>(
-      `/projects/${projectId}/intents/${intentId}/export`,
-      harness ? { harness } : {},
-    ),
+    api
+      .post<Omit<NativeWorkflowExport, 'downloadUrl'> & { downloadUrl: DownloadTarget }>(
+        `/projects/${projectId}/intents/${intentId}/export`,
+        harness ? { harness } : {},
+      )
+      .then(async (exported): Promise<NativeWorkflowExport> => ({
+        ...exported,
+        downloadUrl: await resolveDownloadUrl(exported.downloadUrl),
+      })),
   // Permanent delete: removes the intent's graph data, process state and
   // realtime docs. Owner/admin only; refused (409) while RUNNING.
   delete: (projectId: string, intentId: string) =>

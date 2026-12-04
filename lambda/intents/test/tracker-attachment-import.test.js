@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createTrackerAttachmentImporter,
-  createTrackerUploadSigner,
+  createTrackerUploadTarget,
 } from '../tracker-attachment-import.js';
 import { normalizeImportedAttachment } from '../attachments.js';
 
@@ -54,7 +54,7 @@ describe('tracker import through intent attachments', () => {
       bucket: 'artifacts',
       invokeTracker,
       ingest,
-      uploadUrl: vi.fn(async () => 'https://artifacts.s3.amazonaws.com/signed'),
+      uploadTarget: vi.fn(async () => ({ uploadUrl: 'https://artifacts.s3.amazonaws.com/signed' })),
     });
   });
 
@@ -188,6 +188,22 @@ describe('tracker import through intent attachments', () => {
     expect(meta.attachmentRevision).toBe(2);
   });
 
+  it('hands the tracker a bucket and key target unchanged', async () => {
+    const upload = { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/u' };
+    importer = createTrackerAttachmentImporter({
+      store,
+      s3,
+      bucket: 'artifacts',
+      invokeTracker,
+      ingest,
+      uploadTarget: vi.fn(async () => ({ upload })),
+    });
+    await importer.importOne(meta, 'user-1', 'asset-1');
+    const request = invokeTracker.mock.calls.find(([input]) => input.attachmentId)[0];
+    expect(request.upload).toEqual(upload);
+    expect(request).not.toHaveProperty('uploadUrl');
+  });
+
   it('keeps provider failures isolated from existing attachments', async () => {
     invokeTracker.mockResolvedValueOnce({ status: 'failed', reason: 'Missing access' });
     expect(await importer.importOne(meta, 'user-1', 'asset-1')).toEqual({
@@ -200,15 +216,26 @@ describe('tracker import through intent attachments', () => {
 
 describe('provider file descriptors', () => {
   it('presigns uploads without an empty-body checksum', async () => {
-    const sign = createTrackerUploadSigner({
+    const target = createTrackerUploadTarget({
       region: 'eu-central-1',
       credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
     });
-    const url = new URL(await sign('artifacts', 'intent-attachments/staging/i/imports/1'));
+    const result = await target('artifacts', 'intent-attachments/staging/i/imports/1');
+    expect(Object.keys(result)).toEqual(['uploadUrl']);
+    const url = new URL(result.uploadUrl);
     expect(
       [...url.searchParams.keys()].filter((name) => name.toLowerCase().includes('checksum')),
     ).toEqual([]);
     expect(url.searchParams.get('X-Amz-Content-Sha256')).toBe('UNSIGNED-PAYLOAD');
+  });
+  it('passes a bucket and key, not a URL, when transfers use user credentials', async () => {
+    const target = createTrackerUploadTarget(
+      { region: 'eu-central-1', credentials: { accessKeyId: 'test', secretAccessKey: 'test' } },
+      { FILE_TRANSFER_MODE: 'user-credentials' },
+    );
+    expect(await target('artifacts', 'intent-attachments/staging/i/imports/1')).toEqual({
+      upload: { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/1' },
+    });
   });
   it('infers an extension for extensionless GitHub images', () => {
     expect(

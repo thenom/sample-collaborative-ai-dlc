@@ -1,5 +1,5 @@
 import { attachmentType, validateAttachmentFile } from '@/lib/attachment-policy';
-import { uploadAttachment } from './attachment-upload';
+import { sendFileUpload } from './file-transfers';
 import { discussionsService, type DiscussionFile, type DiscussionScope } from './discussions';
 
 export async function uploadDiscussionFile(
@@ -20,7 +20,7 @@ export async function uploadDiscussionFile(
   });
   signal.throwIfAborted();
   if (upload.attachment) return upload.attachment;
-  await uploadAttachment(upload, file, signal, onProgress);
+  await sendFileUpload(upload, file, { signal, onProgress });
   signal.throwIfAborted();
   const committed = await discussionsService.commitAttachment(scope, discussionId, attachmentId);
   signal.throwIfAborted();

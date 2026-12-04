@@ -25,6 +25,7 @@ import {
 } from '../../source-control/methodology-connections.js';
 import { installBindingsTable } from '../../shared/test/helpers/bindings-table.js';
 import { S3Client, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { AssumeRoleWithWebIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import {
   SSMClient,
   GetParameterCommand,
@@ -3449,6 +3450,117 @@ describe('GET/PUT /projects/:id/custom-rules', () => {
     const docs = JSON.parse(res.body).customRules;
     expect(docs).toEqual([{ filename: 'standards.md' }]);
     expect(docs.every((d) => d.downloadUrl === undefined)).toBe(true);
+  });
+});
+
+describe('custom rules with user-credential file transfers', () => {
+  const stsMock = mockClient(STSClient);
+  const token = { Authorization: 'Bearer owner-id-token' };
+  const stsCalls = () => stsMock.commandCalls(AssumeRoleWithWebIdentityCommand);
+  beforeEach(() => {
+    stsMock.reset();
+    stsMock.on(AssumeRoleWithWebIdentityCommand).resolves({
+      Credentials: {
+        AccessKeyId: 'ASIARULES',
+        SecretAccessKey: 'secret',
+        SessionToken: 'session',
+        Expiration: new Date('2026-01-01T00:15:00.000Z'),
+      },
+    });
+    vi.stubEnv('FILE_TRANSFER_MODE', 'user-credentials');
+    vi.stubEnv('FILE_TRANSFER_ROLE_ARN', 'arn:aws:iam::000000000000:role/file-transfer');
+  });
+  afterEach(() => {
+    vi.stubEnv('FILE_TRANSFER_MODE', '');
+    vi.stubEnv('FILE_TRANSFER_ROLE_ARN', '');
+  });
+  afterAll(() => stsMock.restore());
+
+  const presign = (projectId, sub, headers = token) =>
+    handler({
+      ...customRulesEvent('PUT', projectId, {
+        headers,
+        body: JSON.stringify({ customRules: [{ filename: 'standards.md' }], mode: 'presign' }),
+      }),
+      ...claims(sub),
+    });
+
+  it('returns a PutObject descriptor for each rule upload', async () => {
+    const sub = `u-${randomUUID()}`;
+    const { id } = await createProject(sub);
+    const res = await presign(id, sub);
+    expect(res.statusCode).toBe(200);
+    const [entry] = JSON.parse(res.body).uploadUrls;
+    expect(entry).toMatchObject({
+      filename: 'standards.md',
+      s3Key: `custom-rules/${id}/standards.md`,
+      uploadUrl: {
+        method: 'S3',
+        operation: 'PutObject',
+        key: `custom-rules/${id}/standards.md`,
+        contentType: 'text/markdown',
+        credentials: { accessKeyId: 'ASIARULES' },
+      },
+    });
+    expect(stsCalls()[0].args[0].input).toMatchObject({
+      WebIdentityToken: 'owner-id-token',
+      RoleSessionName: sub,
+    });
+  });
+
+  it('returns a GetObject descriptor for an owner download', async () => {
+    const sub = `u-${randomUUID()}`;
+    const { id } = await createProject(sub);
+    putObject(`custom-rules/${id}/standards.md`);
+    await handler({
+      ...customRulesEvent('PUT', id, {
+        headers: token,
+        body: JSON.stringify({ customRules: [{ filename: 'standards.md' }], mode: 'commit' }),
+      }),
+      ...claims(sub),
+    });
+    const res = await handler({
+      ...customRulesEvent('GET', id, { headers: token }),
+      ...claims(sub),
+    });
+    const [doc] = JSON.parse(res.body).customRules;
+    expect(doc.downloadUrl).toMatchObject({
+      method: 'S3',
+      operation: 'GetObject',
+      key: `custom-rules/${id}/standards.md`,
+      contentType: 'text/markdown',
+      filename: 'standards.md',
+    });
+  });
+
+  it('gives a plain member no credentials and denies an outsider before STS', async () => {
+    const ownerSub = `u-${randomUUID()}`;
+    const memberSub = `u-${randomUUID()}`;
+    const { id } = await createProject(ownerSub);
+    await addMember(id, memberSub, 'member');
+    putObject(`custom-rules/${id}/standards.md`);
+    await handler({
+      ...customRulesEvent('PUT', id, {
+        body: JSON.stringify({ customRules: [{ filename: 'standards.md' }], mode: 'commit' }),
+      }),
+      ...claims(ownerSub),
+    });
+    const member = await handler({
+      ...customRulesEvent('GET', id, { headers: token }),
+      ...claims(memberSub),
+    });
+    expect(JSON.parse(member.body).customRules).toEqual([{ filename: 'standards.md' }]);
+    expect((await presign(id, memberSub)).statusCode).toBe(403);
+    expect((await presign(id, `u-${randomUUID()}`)).statusCode).toBe(403);
+    expect(stsCalls()).toHaveLength(0);
+  });
+
+  it('fails the request instead of dropping files when credentials are unavailable', async () => {
+    const sub = `u-${randomUUID()}`;
+    const { id } = await createProject(sub);
+    expect((await presign(id, sub, {})).statusCode).toBe(401);
+    stsMock.on(AssumeRoleWithWebIdentityCommand).rejects(new Error('AccessDenied'));
+    expect((await presign(id, sub)).statusCode).toBe(503);
   });
 });
 

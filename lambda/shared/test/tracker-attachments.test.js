@@ -170,4 +170,41 @@ describe('tracker file transfer', () => {
     expect(result.reason).toContain('cannot access');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+  describe('with a bucket and key instead of an upload URL', () => {
+    const file = () => new Response('hello', { headers: { 'Content-Type': 'text/plain' } });
+    const target = { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/u' };
+
+    it('writes the bytes with its own S3 client and never fetches a URL', async () => {
+      const s3 = { send: vi.fn().mockResolvedValue({ VersionId: 'v2' }) };
+      const fetchImpl = vi.fn();
+      const result = await transfer({
+        uploadUrl: undefined,
+        upload: target,
+        s3,
+        request: vi.fn().mockResolvedValue(file()),
+        fetchImpl,
+      });
+      expect(result).toMatchObject({ status: 'downloaded', versionId: 'v2', size: 5 });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      const [command] = s3.send.mock.calls[0];
+      expect(command.constructor.name).toBe('PutObjectCommand');
+      expect(command.input).toMatchObject({
+        Bucket: 'artifacts',
+        Key: 'intent-attachments/staging/i/imports/u',
+        ContentType: 'text/plain',
+      });
+      expect(command.input.Body.toString()).toBe('hello');
+    });
+
+    it('fails when the stored object has no version', async () => {
+      const s3 = { send: vi.fn().mockResolvedValue({}) };
+      const result = await transfer({
+        uploadUrl: undefined,
+        upload: target,
+        s3,
+        request: vi.fn().mockResolvedValue(file()),
+      });
+      expect(result.status).toBe('failed');
+    });
+  });
 });

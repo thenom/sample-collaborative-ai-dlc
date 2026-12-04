@@ -11,7 +11,41 @@ vi.mock('./api', () => ({
   },
 }));
 
+const resolveDownloadUrl = vi.hoisted(() =>
+  vi.fn(async (target: unknown) => (typeof target === 'string' ? target : 'blob:local/1')),
+);
+vi.mock('./file-transfers', () => ({ resolveDownloadUrl }));
+
 import { intentsService } from './intents';
+
+const descriptor = { method: 'S3', operation: 'GetObject', bucket: 'b', key: 'k' };
+
+describe('intentsService file downloads', () => {
+  beforeEach(() => {
+    get.mockReset();
+    post.mockReset();
+  });
+
+  it('keeps a presigned attachment URL and resolves a descriptor to a page URL', async () => {
+    get.mockResolvedValueOnce({ url: 'https://bucket.example/get' });
+    expect(await intentsService.attachmentDownload('p1', 'i1', 'a1', true)).toEqual({
+      url: 'https://bucket.example/get',
+    });
+    get.mockResolvedValueOnce({ url: descriptor });
+    expect(await intentsService.attachmentDownload('p1', 'i1', 'a1')).toEqual({
+      url: 'blob:local/1',
+    });
+    expect(resolveDownloadUrl).toHaveBeenLastCalledWith(descriptor);
+  });
+
+  it('resolves the workspace export download', async () => {
+    post.mockResolvedValueOnce({ filename: 'e.zip', downloadUrl: descriptor });
+    expect(await intentsService.exportWorkflow('p1', 'i1', 'codex')).toEqual({
+      filename: 'e.zip',
+      downloadUrl: 'blob:local/1',
+    });
+  });
+});
 
 describe('intentsService request paths', () => {
   beforeEach(() => {

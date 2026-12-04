@@ -47,6 +47,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { KMSClient, SignCommand } from '@aws-sdk/client-kms';
+import { AssumeRoleWithWebIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { COMPOSE_GRANT_TTL_SECONDS, verifyGatewayGrant } from '../../shared/gateway-grant.js';
 // Used to compute the deterministic stage-instance ids the rewind flow resets/supersedes.
 import { stageInstanceId as planStageInstanceId } from '../../shared/v2-execution-plan.js';
@@ -2473,6 +2474,59 @@ describe('POST /projects/{id}/intents/{intentId}/export', () => {
         validateSnapshot: expect.any(Function),
       }),
     );
+  });
+
+  it('binds the caller to the export download in user-credentials mode', async () => {
+    const stsMock = mockClient(STSClient);
+    stsMock.on(AssumeRoleWithWebIdentityCommand).resolves({
+      Credentials: {
+        AccessKeyId: 'ASIAEXPORT',
+        SecretAccessKey: 's',
+        SessionToken: 't',
+        Expiration: new Date('2026-08-14T16:15:00.000Z'),
+      },
+    });
+    vi.stubEnv('FILE_TRANSFER_MODE', 'user-credentials');
+    vi.stubEnv('FILE_TRANSFER_ROLE_ARN', 'arn:aws:iam::000000000000:role/file-transfer');
+    try {
+      const sub = `u-${randomUUID()}`;
+      const { projectId, intent, meta } = await createExportableIntent(sub, 'WAITING');
+      seedCheckpoint(intent.id, meta);
+      let target;
+      createNativeExportSpy.mockImplementationOnce(async ({ downloadUrl }) => {
+        target = await downloadUrl({
+          bucket: 'artifacts-test',
+          key: `workflow-exports/${intent.id}/e.zip`,
+          filename: 'e.zip',
+          contentType: 'application/zip',
+          expiresIn: 900,
+        });
+        return { downloadUrl: target, expiresAt: '2026-08-14T16:00:00.000Z' };
+      });
+      const res = await handler({
+        httpMethod: 'POST',
+        path: `/projects/${projectId}/intents/${intent.id}/export`,
+        pathParameters: { projectId, intentId: intent.id },
+        headers: { Authorization: 'Bearer export-token' },
+        body: JSON.stringify({ harness: 'codex' }),
+        ...claims(sub),
+      });
+      expect(res.statusCode).toBe(201);
+      expect(JSON.parse(res.body).downloadUrl).toMatchObject({
+        method: 'S3',
+        operation: 'GetObject',
+        key: `workflow-exports/${intent.id}/e.zip`,
+        filename: 'e.zip',
+        credentials: { accessKeyId: 'ASIAEXPORT' },
+      });
+      expect(stsMock.commandCalls(AssumeRoleWithWebIdentityCommand)[0].args[0].input).toMatchObject(
+        { WebIdentityToken: 'export-token', RoleSessionName: sub },
+      );
+    } finally {
+      vi.stubEnv('FILE_TRANSFER_MODE', '');
+      vi.stubEnv('FILE_TRANSFER_ROLE_ARN', '');
+      stsMock.restore();
+    }
   });
 
   it('uses the intent SHA catalog when SYSTEM workflow versions were reseeded', async () => {
@@ -18378,5 +18432,160 @@ describe('files supplied with a human answer', () => {
     expect((await reserve('outsider', projectId, id, 'h1')).statusCode).toBe(403);
     procStore.get(keyOf(`EXEC#${id}`, 'HUMAN#h1')).status = 'superseded';
     expect((await reserve(sub, projectId, id, 'h1')).statusCode).toBe(409);
+  });
+});
+
+describe('file transfers with user credentials', () => {
+  const stsMock = mockClient(STSClient);
+  const token = { Authorization: 'Bearer caller-id-token' };
+  const policyOf = (call) => JSON.parse(call.args[0].input.Policy);
+  const stsCalls = () => stsMock.commandCalls(AssumeRoleWithWebIdentityCommand);
+  beforeEach(() => {
+    stsMock.reset();
+    stsMock.on(AssumeRoleWithWebIdentityCommand).resolves({
+      Credentials: {
+        AccessKeyId: 'ASIAEXAMPLE',
+        SecretAccessKey: 'secret',
+        SessionToken: 'session',
+        Expiration: new Date('2026-01-01T00:15:00.000Z'),
+      },
+    });
+    vi.stubEnv('FILE_TRANSFER_MODE', 'user-credentials');
+    vi.stubEnv('FILE_TRANSFER_ROLE_ARN', 'arn:aws:iam::000000000000:role/file-transfer');
+  });
+  afterEach(() => {
+    vi.stubEnv('FILE_TRANSFER_MODE', '');
+    vi.stubEnv('FILE_TRANSFER_ROLE_ARN', '');
+  });
+  afterAll(() => stsMock.restore());
+
+  const upload = (sub, projectId, intentId, headers = token) =>
+    handler({
+      httpMethod: 'POST',
+      path: `/projects/${projectId}/intents/${intentId}/attachments/upload`,
+      pathParameters: { projectId, intentId },
+      headers,
+      body: JSON.stringify({
+        attachments: [{ filename: 'brief.pdf', mimeType: 'application/pdf', size: 10 }],
+      }),
+      ...claims(sub),
+    });
+  const download = (sub, projectId, intentId, query) =>
+    handler({
+      httpMethod: 'GET',
+      path: `/projects/${projectId}/intents/${intentId}/attachments`,
+      pathParameters: { projectId, intentId },
+      queryStringParameters: query,
+      headers: token,
+      ...claims(sub),
+    });
+
+  it('returns a PutObject descriptor for each reserved attachment upload', async () => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    const { id: intentId } = JSON.parse((await createIntent(sub, projectId)).body);
+    const result = await upload(sub, projectId, intentId);
+    expect(result.statusCode).toBe(200);
+    const [entry] = JSON.parse(result.body).uploads;
+    expect(entry).toMatchObject({
+      method: 'S3',
+      operation: 'PutObject',
+      bucket: 'artifacts-test',
+      key: entry.s3Key,
+      contentType: 'application/pdf',
+      mimeType: 'application/pdf',
+      size: 10,
+      credentials: { accessKeyId: 'ASIAEXAMPLE', expiration: '2026-01-01T00:15:00.000Z' },
+    });
+    expect(entry.s3Key).toMatch(new RegExp(`^intent-attachments/staging/${intentId}/`));
+    expect(entry).not.toHaveProperty('url');
+    expect(entry).not.toHaveProperty('fields');
+    const [call] = stsCalls();
+    expect(call.args[0].input).toMatchObject({
+      WebIdentityToken: 'caller-id-token',
+      RoleSessionName: sub,
+      DurationSeconds: 900,
+    });
+    expect(policyOf(call).Statement[0].Resource).toBe(`arn:aws:s3:::artifacts-test/${entry.s3Key}`);
+  });
+
+  it('denies a non-member before asking STS for credentials', async () => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    const { id: intentId } = JSON.parse((await createIntent(sub, projectId)).body);
+    const result = await upload('outsider', projectId, intentId);
+    expect(result.statusCode).toBe(403);
+    expect(stsCalls()).toHaveLength(0);
+  });
+
+  it('answers 401 without a caller token and 503 when STS refuses', async () => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    const { id: intentId } = JSON.parse((await createIntent(sub, projectId)).body);
+    expect((await upload(sub, projectId, intentId, {})).statusCode).toBe(401);
+    expect(stsCalls()).toHaveLength(0);
+    stsMock.on(AssumeRoleWithWebIdentityCommand).rejects(new Error('AccessDenied'));
+    const refused = await upload(sub, projectId, intentId);
+    expect(refused.statusCode).toBe(503);
+    expect(refused.body).not.toContain('X-Amz-Signature');
+  });
+
+  it('returns a PutObject descriptor for the compose report upload', async () => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    const intent = JSON.parse((await createIntent(sub, projectId)).body);
+    const res = await handler({
+      httpMethod: 'POST',
+      path: `/projects/${projectId}/intents/${intent.id}/compose-report-upload`,
+      pathParameters: { projectId, intentId: intent.id },
+      headers: token,
+      ...claims(sub),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.key).toMatch(new RegExp(`^compose-reports/${intent.id}/`));
+    expect(body.expiresIn).toBe(300);
+    expect(body.uploadUrl).toMatchObject({
+      method: 'S3',
+      operation: 'PutObject',
+      key: body.key,
+      contentType: 'application/json',
+    });
+  });
+
+  it('returns a versioned GetObject descriptor for an attachment download', async () => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    const { id } = JSON.parse((await createIntent(sub, projectId)).body);
+    procStore.get(keyOf(`EXEC#${id}`, 'META')).attachments = [
+      {
+        attachmentId: 'a1',
+        filename: 'diagram.png',
+        mimeType: 'image/png',
+        size: 3,
+        uploadedAt: new Date().toISOString(),
+        s3Key: `intent-attachments/committed/${id}/a1.png`,
+        s3VersionId: 'immutable-version',
+      },
+    ];
+    const preview = JSON.parse(
+      (await download(sub, projectId, id, { download: 'a1', preview: 'true' })).body,
+    );
+    expect(preview.url).toMatchObject({
+      method: 'S3',
+      operation: 'GetObject',
+      key: `intent-attachments/committed/${id}/a1.png`,
+      versionId: 'immutable-version',
+      contentType: 'image/png',
+      filename: 'diagram.png',
+    });
+    const saved = JSON.parse((await download(sub, projectId, id, { download: 'a1' })).body);
+    expect(saved.url.contentType).toBe('application/octet-stream');
+    expect(policyOf(stsCalls()[0]).Statement[0].Action).toEqual([
+      's3:GetObject',
+      's3:GetObjectVersion',
+    ]);
+    expect((await download('outsider', projectId, id, { download: 'a1' })).statusCode).toBe(403);
+    expect(stsCalls()).toHaveLength(2);
   });
 });

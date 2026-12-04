@@ -4,6 +4,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
 import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 import {
   provider as jiraProvider,
@@ -952,6 +953,35 @@ describe('jira-cloud — provider methods', () => {
       );
       expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe(`Bearer ${ACCESS_TOKEN}`);
       expect(fetchMock.mock.calls[2][1].headers).not.toHaveProperty('Authorization');
+    });
+
+    it('writes a native Jira file to a bucket and key with the trackers role', async () => {
+      const s3 = mockClient(S3Client);
+      s3.on(PutObjectCommand).resolves({ VersionId: 'v2' });
+      fetchMock
+        .mockResolvedValueOnce(
+          okResponse({
+            fields: {
+              project: { key: 'PROJ' },
+              attachment: [{ id: '100', filename: 'spec.txt', mimeType: 'text/plain', size: 9 }],
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('doc-bytes', { headers: { 'content-type': 'text/plain' } }),
+        );
+      const result = await jiraProvider.issueAttachments(ctx(), 'PROJ', 'PROJ-42', {
+        attachmentId: '100',
+        maxBytes: 100,
+        upload: { bucket: 'artifacts', key: 'intent-attachments/staging/i/imports/u' },
+      });
+      expect(result).toMatchObject({ status: 'downloaded', versionId: 'v2', size: 9 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(s3.commandCalls(PutObjectCommand)[0].args[0].input).toMatchObject({
+        Bucket: 'artifacts',
+        Key: 'intent-attachments/staging/i/imports/u',
+      });
+      s3.restore();
     });
 
     it('rejects attachments from a Jira issue outside the bound project', async () => {

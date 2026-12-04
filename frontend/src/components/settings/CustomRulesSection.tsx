@@ -4,6 +4,14 @@
 
 import { useRef, useState } from 'react';
 import type { CustomRule } from '@/services/projects';
+import {
+  isS3Transfer,
+  resolveDownloadUrl,
+  sendFileUpload,
+  type DownloadTarget,
+  type PresignedPost,
+  type UploadTarget,
+} from '@/services/file-transfers';
 import { Button } from '@/components/ui/button';
 import {
   AlertDialog,
@@ -24,7 +32,7 @@ const MAX_FILE_SIZE = 100 * 1024; // 100 KB
 export interface UploadUrl {
   filename: string;
   s3Key: string;
-  uploadUrl: string;
+  uploadUrl: Exclude<UploadTarget, PresignedPost>;
 }
 
 interface Props {
@@ -90,14 +98,9 @@ export function CustomRulesSection({
       // 2) Upload each body to S3.
       const results = await Promise.allSettled(
         files.map((f) =>
-          fetch(urlByName.get(f.name)!, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'text/markdown' },
-            body: f,
-          }).then((r) => {
-            if (!r.ok) throw new Error(`${f.name}: HTTP ${r.status}`);
-            return f.name;
-          }),
+          sendFileUpload(urlByName.get(f.name)!, f, { contentType: 'text/markdown' }).then(
+            () => f.name,
+          ),
         ),
       );
       const uploaded = results
@@ -177,6 +180,19 @@ export function CustomRulesSection({
     performUpload(valid);
   };
 
+  // A descriptor download has no URL to link to until it is read.
+  const saveDownload = async (target: DownloadTarget, filename: string) => {
+    clear();
+    try {
+      const link = document.createElement('a');
+      link.href = await resolveDownloadUrl(target);
+      link.download = filename;
+      link.click();
+    } catch (err) {
+      fail(err instanceof Error ? err.message : `Failed to download ${filename}`);
+    }
+  };
+
   const handleDelete = async (filename: string) => {
     clear();
     setUploading(true);
@@ -241,14 +257,19 @@ export function CustomRulesSection({
                 {canEdit && (
                   <div className="flex items-center gap-1 shrink-0">
                     <Button
-                      asChild={!!doc.downloadUrl}
+                      asChild={typeof doc.downloadUrl === 'string'}
                       size="icon"
                       variant="ghost"
                       className="h-7 w-7 text-muted-foreground hover:text-foreground"
                       disabled={!doc.downloadUrl}
                       title="Download"
+                      onClick={
+                        isS3Transfer(doc.downloadUrl)
+                          ? () => void saveDownload(doc.downloadUrl!, doc.filename)
+                          : undefined
+                      }
                     >
-                      {doc.downloadUrl ? (
+                      {typeof doc.downloadUrl === 'string' ? (
                         <a
                           href={doc.downloadUrl}
                           download={doc.filename}
