@@ -86,4 +86,38 @@ describe('CustomRulesSection file transfers', () => {
     expect(link.download).toBe('standards.md');
     click.mockRestore();
   });
+
+  it('requests an on-request download on click and saves the returned target', async () => {
+    transfers.resolveDownloadUrl.mockResolvedValue('blob:local/2');
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const onRequestDownload = vi.fn().mockResolvedValue({ downloadUrl: descriptor });
+    renderSection([{ filename: 'standards.md', s3Key: 'k', download: 'on-request' }], {
+      onRequestDownload,
+    });
+    const button = screen.getByTitle('Download');
+    expect(button).toBeEnabled();
+    expect(button.closest('a')).toBeNull();
+    await userEvent.click(button);
+    await waitFor(() => expect(click).toHaveBeenCalled());
+    expect(onRequestDownload).toHaveBeenCalledWith('standards.md');
+    expect(transfers.resolveDownloadUrl).toHaveBeenCalledWith(descriptor);
+    const link = click.mock.contexts[0] as HTMLAnchorElement;
+    expect(link.href).toBe('blob:local/2');
+    expect(link.download).toBe('standards.md');
+    click.mockRestore();
+  });
+
+  it('reports a failed on-request download', async () => {
+    const props = renderSection(
+      [{ filename: 'standards.md', s3Key: 'k', download: 'on-request' }],
+      {
+        onRequestDownload: vi.fn().mockRejectedValue(new Error('Sign in again to transfer files')),
+      },
+    );
+    await userEvent.click(screen.getByTitle('Download'));
+    await waitFor(() =>
+      expect(props.onError).toHaveBeenCalledWith('Sign in again to transfer files'),
+    );
+    expect(transfers.resolveDownloadUrl).not.toHaveBeenCalled();
+  });
 });

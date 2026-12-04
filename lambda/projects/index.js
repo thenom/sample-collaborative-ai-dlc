@@ -43,7 +43,11 @@ import {
   ListObjectVersionsCommand,
   DeleteObjectsCommand,
 } from '@aws-sdk/client-s3';
-import { createFileTransfers, FileTransferError } from '../shared/file-transfers.js';
+import {
+  createFileTransfers,
+  FileTransferError,
+  userCredentialTransfers,
+} from '../shared/file-transfers.js';
 import { Logger } from '@aws-lambda-powertools/logger';
 import nodePath from 'node:path';
 import { buildResponse } from '../shared/response.js';
@@ -1197,7 +1201,9 @@ const checkCrossTierRefCollision = async (projectId, projectJson) => {
 // Project-level custom agent rules: GET/PUT /projects/{projectId}/custom-rules
 // Metadata (filename + s3Key) lives on the Project vertex `custom_rules`
 // property; the .md bodies live in S3 under custom-rules/{projectId}/. GET
-// returns presigned download URLs; PUT returns presigned upload URLs.
+// returns presigned download URLs (in user-credential transfer mode, a
+// marker instead, and GET ?download=<filename> mints one rule's download);
+// PUT returns presigned upload URLs.
 // ---------------------------------------------------------------------------
 
 // Permanently purge an S3 object INCLUDING all noncurrent versions — the
@@ -1254,24 +1260,44 @@ const handleProjectCustomRules = async (
       docs = [];
     }
 
+    const mintDownload = (doc) =>
+      transfers.download({
+        event,
+        bucket: artifactsBucket,
+        key: doc.s3Key,
+        contentType: 'text/markdown',
+        filename: doc.filename,
+        expiresIn: 3600,
+      });
+
+    // GET ?download=<filename> — owner-only download target for one rule,
+    // requested when the owner clicks it.
+    const requested = event.queryStringParameters?.download;
+    if (requested !== undefined) {
+      if (!canEdit) {
+        return response(403, { error: 'Only project owners can download custom rules' });
+      }
+      const doc = docs.find((d) => d.filename === requested);
+      if (!doc?.s3Key || !artifactsBucket) {
+        return response(404, { error: 'Custom rule not found' });
+      }
+      return response(200, { filename: doc.filename, downloadUrl: await mintDownload(doc) });
+    }
+
+    // User-credential transfers mint credentials per download, so the listing
+    // only marks each owner rule as downloadable on request.
+    const onRequest = userCredentialTransfers();
     const docsWithUrls = await Promise.all(
       docs.map(async (doc) => {
         // Members see the filename only — never a presigned download URL, so
         // the doc body stays owner-only even if the UI leaked a button.
         if (!canEdit) return { filename: doc.filename };
         if (!doc.s3Key || !artifactsBucket) return doc;
+        if (onRequest) return { ...doc, download: 'on-request' };
         try {
-          const downloadUrl = await transfers.download({
-            event,
-            bucket: artifactsBucket,
-            key: doc.s3Key,
-            contentType: 'text/markdown',
-            filename: doc.filename,
-            expiresIn: 3600,
-          });
-          return { ...doc, downloadUrl };
+          return { ...doc, downloadUrl: await mintDownload(doc) };
         } catch (err) {
-          // Missing user credentials fail the request, not one file.
+          // An unsupported transfer mode fails the request, not one file.
           if (err instanceof FileTransferError) throw err;
           return doc;
         }

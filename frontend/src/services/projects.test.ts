@@ -41,6 +41,15 @@ describe('projectsService v2 create/update payloads', () => {
     });
   });
 
+  it('requests one custom rule download by encoded filename', async () => {
+    get.mockResolvedValue({ filename: 'a b.md', downloadUrl: 'https://bucket.example/get' });
+    expect(await projectsService.getCustomRuleDownload('p1', 'a b.md')).toEqual({
+      filename: 'a b.md',
+      downloadUrl: 'https://bucket.example/get',
+    });
+    expect(get).toHaveBeenCalledWith('/projects/p1/custom-rules?download=a%20b.md');
+  });
+
   it('reads the scoped catalog and updates only local business roles by stable IDs', async () => {
     get.mockResolvedValue([{ id: 'architect', name: 'Architect' }]);
     expect(await projectsService.listBusinessRoles('p1')).toEqual([

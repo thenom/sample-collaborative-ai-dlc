@@ -18522,12 +18522,28 @@ describe('file transfers with user credentials', () => {
     const sub = `u-${randomUUID()}`;
     const projectId = await seedV2Project(sub);
     const { id: intentId } = JSON.parse((await createIntent(sub, projectId)).body);
+    const pendingUploads = () =>
+      procStore.get(keyOf(`EXEC#${intentId}`, 'META')).pendingAttachmentUploads ?? [];
     expect((await upload(sub, projectId, intentId, {})).statusCode).toBe(401);
     expect(stsCalls()).toHaveLength(0);
+    expect(pendingUploads()).toEqual([]);
     stsMock.on(AssumeRoleWithWebIdentityCommand).rejects(new Error('AccessDenied'));
     const refused = await upload(sub, projectId, intentId);
     expect(refused.statusCode).toBe(503);
     expect(refused.body).not.toContain('X-Amz-Signature');
+    // Nothing is reserved when a target cannot be minted.
+    expect(pendingUploads()).toEqual([]);
+  });
+
+  it('reserves the attachment once its upload target is minted', async () => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    const { id: intentId } = JSON.parse((await createIntent(sub, projectId)).body);
+    const result = await upload(sub, projectId, intentId);
+    expect(result.statusCode).toBe(200);
+    const [entry] = JSON.parse(result.body).uploads;
+    const [reserved] = procStore.get(keyOf(`EXEC#${intentId}`, 'META')).pendingAttachmentUploads;
+    expect(reserved).toMatchObject({ attachmentId: entry.attachmentId, s3Key: entry.s3Key });
   });
 
   it('returns a PutObject descriptor for the compose report upload', async () => {

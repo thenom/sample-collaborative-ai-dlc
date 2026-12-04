@@ -44,6 +44,8 @@ interface Props {
   onCommit: (docs: Array<{ filename: string }>) => Promise<{ saved: boolean }>;
   /** Reloads from the server (used after upload/delete to refresh URLs). */
   onRefresh: () => Promise<void>;
+  /** Fetches one rule's download target, for rules listed as `download: 'on-request'`. */
+  onRequestDownload?: (filename: string) => Promise<{ downloadUrl: DownloadTarget }>;
   /** True when the user may edit. */
   canEdit: boolean;
   /** One-line description; the "Maximum N…" sentence is appended automatically. */
@@ -61,6 +63,7 @@ export function CustomRulesSection({
   onPresign,
   onCommit,
   onRefresh,
+  onRequestDownload,
   canEdit,
   description,
   title = 'Custom Agent Rules',
@@ -180,18 +183,23 @@ export function CustomRulesSection({
     performUpload(valid);
   };
 
-  // A descriptor download has no URL to link to until it is read.
-  const saveDownload = async (target: DownloadTarget, filename: string) => {
+  // A descriptor download has no URL to link to until it is read. An
+  // on-request rule first asks the server for its target.
+  const saveDownload = async (target: DownloadTarget | undefined, filename: string) => {
     clear();
     try {
+      const resolved = target ?? (await onRequestDownload!(filename)).downloadUrl;
       const link = document.createElement('a');
-      link.href = await resolveDownloadUrl(target);
+      link.href = await resolveDownloadUrl(resolved);
       link.download = filename;
       link.click();
     } catch (err) {
       fail(err instanceof Error ? err.message : `Failed to download ${filename}`);
     }
   };
+
+  const onRequest = (doc: CustomRule) =>
+    !doc.downloadUrl && doc.download === 'on-request' && !!onRequestDownload;
 
   const handleDelete = async (filename: string) => {
     clear();
@@ -261,11 +269,11 @@ export function CustomRulesSection({
                       size="icon"
                       variant="ghost"
                       className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                      disabled={!doc.downloadUrl}
+                      disabled={!doc.downloadUrl && !onRequest(doc)}
                       title="Download"
                       onClick={
-                        isS3Transfer(doc.downloadUrl)
-                          ? () => void saveDownload(doc.downloadUrl!, doc.filename)
+                        isS3Transfer(doc.downloadUrl) || onRequest(doc)
+                          ? () => void saveDownload(doc.downloadUrl, doc.filename)
                           : undefined
                       }
                     >

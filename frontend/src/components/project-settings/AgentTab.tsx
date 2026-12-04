@@ -330,6 +330,9 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
   const commitCustomRules = (docs: Array<{ filename: string }>) =>
     projectsService.commitCustomRules(project.id, docs);
 
+  const requestCustomRuleDownload = (filename: string) =>
+    projectsService.getCustomRuleDownload(project.id, filename);
+
   const refreshCustomRules = async () => {
     const refreshed = await projectsService.getCustomRules(project.id);
     setCustomRules(refreshed.customRules ?? []);
@@ -686,6 +689,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
         onPresign={presignCustomRules}
         onCommit={commitCustomRules}
         onRefresh={refreshCustomRules}
+        onRequestDownload={requestCustomRuleDownload}
         canEdit={canEdit}
         description="Markdown documents loaded into the agent context for every stage in this space (coding standards, API references, framework guidelines, etc.)."
         onSuccess={(text) => setCustomMsg({ kind: 'success', text })}

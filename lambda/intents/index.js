@@ -4365,6 +4365,23 @@ const handleAttachmentUpload = async ({
         : {}),
     };
   });
+  // Mint every upload target before reserving, so a 401/503 from minting
+  // leaves no pending reservation behind. Promotion re-checks the stored type
+  // and size, which a user-credential PutObject cannot pin up front the way
+  // the POST policy does.
+  const uploads = await Promise.all(
+    allocated.map(async (attachment) => {
+      const post = await fileTransfers.postUpload({
+        event,
+        bucket: ARTIFACTS_BUCKET(),
+        key: attachment.s3Key,
+        contentType: attachment.mimeType,
+        exactSize: attachment.size,
+        expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS,
+      });
+      return { ...attachment, ...post, expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS };
+    }),
+  );
   try {
     await store.updateExecution({
       executionId: intentId,
@@ -4387,21 +4404,6 @@ const handleAttachmentUpload = async ({
     }
     throw error;
   }
-  const uploads = await Promise.all(
-    allocated.map(async (attachment) => {
-      // Promotion re-checks the stored type and size, which a user-credential
-      // PutObject cannot pin up front the way the POST policy does.
-      const post = await fileTransfers.postUpload({
-        event,
-        bucket: ARTIFACTS_BUCKET(),
-        key: attachment.s3Key,
-        contentType: attachment.mimeType,
-        exactSize: attachment.size,
-        expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS,
-      });
-      return { ...attachment, ...post, expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS };
-    }),
-  );
   return response(200, { uploads });
 };
 

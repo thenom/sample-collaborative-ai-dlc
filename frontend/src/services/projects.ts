@@ -337,11 +337,14 @@ export type AssignableUser = UserPoolIdentity;
 
 // A project custom agent rule (user-uploaded .md reference doc). `s3Key` is the
 // artifacts-bucket key; `downloadUrl`/`uploadUrl` are minted per request (a
-// presigned URL, or an S3 descriptor in user-credential transfer mode).
+// presigned URL, or an S3 descriptor in user-credential transfer mode). In
+// user-credential mode the listing carries `download: 'on-request'` instead of
+// a `downloadUrl`, and the owner fetches one with getCustomRuleDownload.
 export interface CustomRule {
   filename: string;
   s3Key: string;
   downloadUrl?: DownloadTarget;
+  download?: 'on-request';
   uploadUrl?: Exclude<UploadTarget, PresignedPost>;
 }
 
@@ -486,6 +489,11 @@ export const projectsService = {
   //   commitCustomRules  — persist the final set (after uploads / on delete)
   getCustomRules: (projectId: string) =>
     api.get<{ customRules: CustomRule[] }>(`/projects/${projectId}/custom-rules`),
+  // Owner-only download target for one rule, minted on click.
+  getCustomRuleDownload: (projectId: string, filename: string) =>
+    api.get<{ filename: string; downloadUrl: DownloadTarget }>(
+      `/projects/${projectId}/custom-rules?download=${encodeURIComponent(filename)}`,
+    ),
   presignCustomRules: (projectId: string, customRules: Array<{ filename: string }>) =>
     api.put<{
       uploadUrls: Array<{

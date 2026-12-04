@@ -3321,6 +3321,7 @@ describe('GET/PUT /projects/:id/custom-rules', () => {
     expect(docs).toHaveLength(2);
     expect(docs.map((d) => d.filename).toSorted()).toEqual(['api.md', 'standards.md']);
     expect(docs.every((d) => typeof d.downloadUrl === 'string')).toBe(true);
+    expect(docs.every((d) => d.download === undefined)).toBe(true);
   });
 
   it('commit rejects a filename whose object was never uploaded', async () => {
@@ -3508,29 +3509,74 @@ describe('custom rules with user-credential file transfers', () => {
     });
   });
 
-  it('returns a GetObject descriptor for an owner download', async () => {
-    const sub = `u-${randomUUID()}`;
-    const { id } = await createProject(sub);
-    putObject(`custom-rules/${id}/standards.md`);
+  const commitRule = async (projectId, sub) => {
+    putObject(`custom-rules/${projectId}/standards.md`);
     await handler({
-      ...customRulesEvent('PUT', id, {
+      ...customRulesEvent('PUT', projectId, {
         headers: token,
         body: JSON.stringify({ customRules: [{ filename: 'standards.md' }], mode: 'commit' }),
       }),
       ...claims(sub),
     });
+  };
+  const requestDownload = (projectId, sub, filename = 'standards.md', headers = token) =>
+    handler({
+      ...customRulesEvent('GET', projectId, {
+        headers,
+        queryStringParameters: { download: filename },
+      }),
+      ...claims(sub),
+    });
+
+  it('lists an owner rule as downloadable on request without minting credentials', async () => {
+    const sub = `u-${randomUUID()}`;
+    const { id } = await createProject(sub);
+    await commitRule(id, sub);
+    stsMock.on(AssumeRoleWithWebIdentityCommand).rejects(new Error('AccessDenied'));
     const res = await handler({
       ...customRulesEvent('GET', id, { headers: token }),
       ...claims(sub),
     });
+    expect(res.statusCode).toBe(200);
     const [doc] = JSON.parse(res.body).customRules;
-    expect(doc.downloadUrl).toMatchObject({
-      method: 'S3',
-      operation: 'GetObject',
-      key: `custom-rules/${id}/standards.md`,
-      contentType: 'text/markdown',
+    expect(doc).toMatchObject({ filename: 'standards.md', download: 'on-request' });
+    expect(doc.downloadUrl).toBeUndefined();
+    expect(stsCalls()).toHaveLength(0);
+  });
+
+  it('mints a GetObject descriptor for one named rule on request', async () => {
+    const sub = `u-${randomUUID()}`;
+    const { id } = await createProject(sub);
+    await commitRule(id, sub);
+    const res = await requestDownload(id, sub);
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({
       filename: 'standards.md',
+      downloadUrl: {
+        method: 'S3',
+        operation: 'GetObject',
+        key: `custom-rules/${id}/standards.md`,
+        contentType: 'text/markdown',
+        filename: 'standards.md',
+        credentials: { accessKeyId: 'ASIARULES' },
+      },
     });
+    expect(stsCalls()).toHaveLength(1);
+  });
+
+  it('denies a member the download, returns 404 for an unknown rule and 503 on STS failure', async () => {
+    const ownerSub = `u-${randomUUID()}`;
+    const memberSub = `u-${randomUUID()}`;
+    const { id } = await createProject(ownerSub);
+    await addMember(id, memberSub, 'member');
+    await commitRule(id, ownerSub);
+    expect((await requestDownload(id, memberSub)).statusCode).toBe(403);
+    expect((await requestDownload(id, `u-${randomUUID()}`)).statusCode).toBe(403);
+    expect((await requestDownload(id, ownerSub, 'missing.md')).statusCode).toBe(404);
+    expect(stsCalls()).toHaveLength(0);
+    expect((await requestDownload(id, ownerSub, 'standards.md', {})).statusCode).toBe(401);
+    stsMock.on(AssumeRoleWithWebIdentityCommand).rejects(new Error('AccessDenied'));
+    expect((await requestDownload(id, ownerSub)).statusCode).toBe(503);
   });
 
   it('gives a plain member no credentials and denies an outsider before STS', async () => {
