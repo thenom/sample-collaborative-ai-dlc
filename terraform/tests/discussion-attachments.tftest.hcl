@@ -160,7 +160,7 @@ override_module {
 
 # file_transfer_mode: the default presigned mode adds no environment and no
 # grant; user-credentials tells the three transfer Lambdas which role to assume
-# and lets the trackers Lambda write staged imports itself.
+# and lets the trackers and source-control Lambdas write staged imports themselves.
 run "presigned_file_transfers_add_nothing" {
   command = plan
   module { source = "./modules/api/lambda" }
@@ -180,7 +180,7 @@ run "presigned_file_transfers_add_nothing" {
   }
   assert {
     condition     = length(aws_iam_role_policy.trackers_file_transfer) == 0
-    error_message = "Presigned mode must not grant the trackers Lambda S3 writes."
+    error_message = "Presigned mode must not grant the tracker import Lambdas S3 writes."
   }
 }
 
@@ -208,11 +208,13 @@ run "user_credential_file_transfers_configure_lambdas" {
     error_message = "The intents, projects and discussions Lambdas must receive the mode and the transfer role."
   }
   assert {
-    condition = jsondecode(aws_iam_role_policy.trackers_file_transfer[0].policy).Statement == [{
-      Effect   = "Allow"
-      Action   = ["s3:PutObject"]
-      Resource = "arn:aws:s3:::test-artifacts/intent-attachments/staging/*"
-    }]
-    error_message = "The trackers Lambda may write only staged intent attachments."
+    condition = keys(aws_iam_role_policy.trackers_file_transfer) == ["source_control", "trackers"] && alltrue([
+      for grant in values(aws_iam_role_policy.trackers_file_transfer) : jsondecode(grant.policy).Statement == [{
+        Effect   = "Allow"
+        Action   = ["s3:PutObject"]
+        Resource = "arn:aws:s3:::test-artifacts/intent-attachments/staging/*"
+      }]
+    ])
+    error_message = "The trackers and source-control Lambdas may write only staged intent attachments."
   }
 }

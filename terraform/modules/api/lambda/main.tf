@@ -440,13 +440,17 @@ resource "aws_iam_role_policy" "trackers" {
 }
 
 # User-credential file transfers: tracker attachment import receives a bucket
-# and key instead of a presigned URL and writes the staged object with this
-# role. A system job, so S3 data events name the trackers role.
+# and key instead of a presigned URL and writes the staged object with the
+# role of the Lambda that fetches it (trackers for Jira, source-control for
+# GitHub, GitLab and Azure Boards). A system job, so S3 data events name the role.
 resource "aws_iam_role_policy" "trackers_file_transfer" {
-  count = local.user_credential_file_transfers ? 1 : 0
+  for_each = local.user_credential_file_transfers ? {
+    trackers       = aws_iam_role.trackers.id
+    source_control = aws_iam_role.source_control.id
+  } : {}
 
   name = "tracker-attachment-import"
-  role = aws_iam_role.trackers.id
+  role = each.value
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
